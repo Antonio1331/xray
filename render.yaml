@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: xray-scanbot
+    env: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: BOT_USERNAME
+        value: xray_scanbot
+      - key: ADMIN_ID
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: ROLLYPAY_MOCK_MODE
+        value: "true"
+      - key: ROLLYPAY_API_KEY
+        sync: false
+      - key: ROLLYPAY_WEBHOOK_SECRET
+        sync: false
