@@ -16,6 +16,12 @@ class Config:
     bot_token: str = os.getenv("BOT_TOKEN", "").strip()
     bot_username: str = os.getenv("BOT_USERNAME", "xray_scanbot").lstrip("@").strip()
     admin_id: int = int(os.getenv("ADMIN_ID", "0") or "0")
+    user_agreement_url: str = os.getenv(
+        "USER_AGREEMENT_URL", "https://telegra.ph/Polzovatelskoe-soglashenie-12-07-64"
+    ).strip()
+    privacy_policy_url: str = os.getenv(
+        "PRIVACY_POLICY_URL", "https://telegra.ph/Politika-konfidencialnosti-12-07-89"
+    ).strip()
 
     database_url: str = os.getenv("DATABASE_URL", "").strip()
     sqlite_path: str = os.getenv("SQLITE_PATH", "xray.db").strip()

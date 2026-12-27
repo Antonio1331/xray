@@ -55,18 +55,24 @@ class AdminState(StatesGroup):
     broadcast_content = State()
 
 def reply_menu(user_id: int) -> ReplyKeyboardMarkup:
-    rows = [[KeyboardButton(text="⚡ Сканировать фото")], [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Бонусы")], [KeyboardButton(text="📊 История"), KeyboardButton(text="💬 Поддержка")]]
+    rows = [[KeyboardButton(text="⚡ Сканировать фото")], [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Бонусы")], [KeyboardButton(text="📊 История"), KeyboardButton(text="💬 Поддержка")], [KeyboardButton(text="📄 Документы")]]
     if config.admin_id and user_id == config.admin_id:
         rows.append([KeyboardButton(text="🛠 Админка")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 def menu_inline() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚡ Сканировать фото", callback_data="scan_help")], [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"), InlineKeyboardButton(text="🎁 Бонусы", callback_data="bonuses")], [InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="💬 Поддержка", callback_data="support")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚡ Сканировать фото", callback_data="scan_help")], [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"), InlineKeyboardButton(text="🎁 Бонусы", callback_data="bonuses")], [InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="💬 Поддержка", callback_data="support")], [InlineKeyboardButton(text="📄 Документы", callback_data="documents")]])
 
 OFFER_TEXT = ("<b>Оферта и условия</b>\n\nСервис предоставляет развлекательно-информационный анализ стиля по фотографии. Бесплатная карточка содержит краткий результат; оплата открывает полный цифровой разбор. Возврат возможен при техническом сбое, если отчёт не доставлен. Отправляя фото, вы подтверждаете право на его передачу для анализа. Поддержка доступна через кнопку «💬 Поддержка».")
 
 def consent_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📄 Читать оферту", callback_data="offer_read")], [InlineKeyboardButton(text="✅ Принять и продолжить", callback_data="offer_accept")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="✅ Принять и продолжить", callback_data="offer_accept")]])
+
+def documents_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
+
+def profile_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="📄 Документы", callback_data="documents")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
 
 async def require_terms(user_id: int, chat_id: int) -> bool:
     if await db.accepted_terms(user_id): return True
@@ -178,7 +184,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "offer_read")
 async def offer_read(callback: types.CallbackQuery):
-    await callback.message.edit_text(OFFER_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ Назад", callback_data="offer_back")]]))
+    await callback.message.edit_text(OFFER_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="⬅️ Назад", callback_data="offer_back")]]))
     await callback.answer()
 
 @dp.callback_query(F.data == "offer_back")
@@ -220,7 +226,7 @@ async def _send_profile(tg_id: int, username: str | None, chat_id: int):
             f"Бесплатных открытий: <b>{user['free_unlocks']}</b>\n"
             f"Реферальная ссылка:\n<code>{esc(ref_link)}</code>\n\n"
             f"<b>Последние сканы:</b>\n{hist_text}"
-        ), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]),
+        ), reply_markup=profile_kb(),
     )
 
 
@@ -243,17 +249,24 @@ async def cmd_terms(message: types.Message, state: FSMContext):
     await state.clear()
     await message.answer(
         "<b>Условия использования (Оферта)</b>\n\n"
-        f"1. Сервис @{esc(config.bot_username)} предоставляет цифровой развлекательно-информационный анализ стиля по фото.\n"
-        "2. Оплата открывает доступ к полному текстовому отчёту по выбранному скану (разовая цифровая услуга).\n"
-        "3. Возврат средств производится при техническом сбое, если отчёт не был доставлен.\n"
-        "4. Обратиться в поддержку можно прямо здесь через команду /support."
+        "Официальное пользовательское соглашение и политика конфиденциальности доступны по кнопкам ниже.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)]]),
     )
 
 
 @dp.callback_query(F.data == "terms")
 async def cb_terms(callback: types.CallbackQuery):
-    await callback.message.edit_text(OFFER_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]))
+    await callback.message.edit_text(OFFER_TEXT, reply_markup=documents_kb())
     await callback.answer()
+
+@dp.callback_query(F.data == "documents")
+async def cb_documents(callback: types.CallbackQuery):
+    await callback.message.edit_text("<b>Документы</b>\nОфициальные условия сервиса и политика обработки данных.", reply_markup=documents_kb())
+    await callback.answer()
+
+@dp.message(Command("privacy"))
+async def cmd_privacy(message: types.Message):
+    await message.answer("Политика конфиденциальности:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть политику конфиденциальности", url=config.privacy_policy_url)]]))
 
 
 @dp.message(Command("support"))
@@ -638,6 +651,8 @@ async def fallback_message(message: types.Message):
         if await require_terms(message.from_user.id, message.chat.id): await show_history(message.chat.id, message.from_user.id)
     elif txt == "💬 Поддержка":
         await start_support_message(message, dp.fsm.get_context(bot=bot, chat_id=message.chat.id, user_id=message.from_user.id))
+    elif txt == "📄 Документы":
+        await message.answer("<b>Документы</b>\nОфициальные условия сервиса и политика обработки данных.", reply_markup=documents_kb())
     elif txt == "🛠 Админка":
         if config.admin_id and message.from_user.id == config.admin_id: await show_admin(message.chat.id)
     else:
@@ -804,6 +819,7 @@ async def main():
         BotCommand(command="start", description="Запустить РЕНТГЕН"),
         BotCommand(command="profile", description="Мой профиль и история"),
         BotCommand(command="terms", description="Оферта и условия"),
+        BotCommand(command="privacy", description="Политика конфиденциальности"),
         BotCommand(command="support", description="Написать в поддержку"),
         BotCommand(command="paysupport", description="Вопросы по оплате"),
         BotCommand(command="admin", description="Админ-панель"),
