@@ -4,6 +4,13 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+TARIFFS = {
+    "single": {"title": "1 разбор", "rub": 49, "stars": 35, "credits": 1},
+    "pack_5": {"title": "5 разборов (-19%)", "rub": 199, "stars": 130, "credits": 5},
+    "pro_30d": {"title": "PRO / Безлимит на 30 дней", "rub": 499, "stars": 320, "credits": 0, "subscription_days": 30},
+}
+PRO_DAILY_LIMIT = 20
+
 
 def _as_bool(value: str, default: bool = False) -> bool:
     if not value:
@@ -38,6 +45,7 @@ class Config:
     rollypay_api_key: str = os.getenv("ROLLYPAY_API_KEY", "").strip()
     rollypay_webhook_secret: str = os.getenv("ROLLYPAY_WEBHOOK_SECRET", "").strip()
     rollypay_signature_header: str = os.getenv("ROLLYPAY_SIGNATURE_HEADER", "X-Signature").strip()
+    rollypay_test_mode: bool = _as_bool(os.getenv("ROLLYPAY_TEST_MODE", "false"), default=False)
 
     web_host: str = os.getenv("WEB_HOST", "0.0.0.0").strip()
     port: int = int(os.getenv("PORT", "8080"))

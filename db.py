@@ -3,7 +3,7 @@ from typing import Optional
 import aiosqlite
 import asyncpg
 
-from config import config
+from config import config, TARIFFS, PRO_DAILY_LIMIT
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
@@ -15,6 +15,10 @@ CREATE TABLE IF NOT EXISTS users (
     has_scanned INTEGER NOT NULL DEFAULT 0,
     terms_accepted INTEGER NOT NULL DEFAULT 0,
     terms_accepted_at TEXT,
+    credits INTEGER NOT NULL DEFAULT 0,
+    subscription_until TEXT,
+    pro_scans_today INTEGER NOT NULL DEFAULT 0,
+    pro_scans_reset_date TEXT,
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS analyses (
@@ -50,6 +54,20 @@ CREATE TABLE IF NOT EXISTS support_tickets (
     status TEXT NOT NULL DEFAULT 'open',
     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS payments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('rollypay', 'stars')),
+    external_id TEXT NOT NULL,
+    tariff_code TEXT NOT NULL CHECK (tariff_code IN ('single', 'pack_5', 'pro_30d')),
+    amount INTEGER NOT NULL,
+    currency TEXT NOT NULL CHECK (currency IN ('RUB', 'XTR')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    paid_at TEXT,
+    UNIQUE(provider, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC);
 """
 
 
@@ -84,6 +102,10 @@ class Database:
                     await conn.execute(schema_path.read_text(encoding="utf-8"))
                     await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE")
                     await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ")
+                    await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT NULL DEFAULT 0")
+                    await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_until TIMESTAMPTZ")
+                    await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_scans_today INTEGER NOT NULL DEFAULT 0")
+                    await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_scans_reset_date DATE")
         else:
             self._sqlite = await aiosqlite.connect(config.sqlite_path)
             self._sqlite.row_factory = aiosqlite.Row
@@ -95,6 +117,14 @@ class Database:
                 await self._sqlite.execute("ALTER TABLE users ADD COLUMN terms_accepted INTEGER NOT NULL DEFAULT 0")
             if "terms_accepted_at" not in columns:
                 await self._sqlite.execute("ALTER TABLE users ADD COLUMN terms_accepted_at TEXT")
+            for name, definition in (
+                ("credits", "INTEGER NOT NULL DEFAULT 0"),
+                ("subscription_until", "TEXT"),
+                ("pro_scans_today", "INTEGER NOT NULL DEFAULT 0"),
+                ("pro_scans_reset_date", "TEXT"),
+            ):
+                if name not in columns:
+                    await self._sqlite.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
             await self._sqlite.commit()
 
     async def accept_terms(self, tg_id: int):
@@ -115,11 +145,11 @@ class Database:
             "new24": "SELECT COUNT(*) FROM users WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '1 day'",
             "new7": "SELECT COUNT(*) FROM users WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days'",
             "scans": "SELECT COUNT(*) FROM analyses", "unlocked": "SELECT COUNT(*) FROM analyses WHERE is_unlocked = TRUE",
-            "payers": "SELECT COUNT(DISTINCT tg_id) FROM orders WHERE status = 'paid'",
-            "stars_count": "SELECT COUNT(*) FROM orders WHERE status = 'paid' AND provider = 'stars'",
-            "stars_sum": "SELECT COALESCE(SUM(amount),0) FROM orders WHERE status = 'paid' AND provider = 'stars'",
-            "sbp_count": "SELECT COUNT(*) FROM orders WHERE status = 'paid' AND provider = 'rollypay_sbp'",
-            "sbp_sum": "SELECT COALESCE(SUM(amount),0) FROM orders WHERE status = 'paid' AND provider = 'rollypay_sbp'",
+            "payers": "SELECT COUNT(DISTINCT user_id) FROM (SELECT tg_id AS user_id FROM orders WHERE status='paid' UNION SELECT user_id FROM payments WHERE status='paid') AS paid_users",
+            "stars_count": "SELECT (SELECT COUNT(*) FROM orders WHERE status='paid' AND provider='stars') + (SELECT COUNT(*) FROM payments WHERE status='paid' AND provider='stars')",
+            "stars_sum": "SELECT (SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid' AND provider='stars') + (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid' AND provider='stars')",
+            "sbp_count": "SELECT (SELECT COUNT(*) FROM orders WHERE status='paid' AND provider='rollypay_sbp') + (SELECT COUNT(*) FROM payments WHERE status='paid' AND provider='rollypay')",
+            "sbp_sum": "SELECT (SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid' AND provider='rollypay_sbp') + (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid' AND provider='rollypay')",
             "free": "SELECT COUNT(*) FROM analyses WHERE is_unlocked = TRUE AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.analysis_id = analyses.id AND status = 'paid')",
         }
         out = {}
@@ -133,8 +163,9 @@ class Database:
         return out
 
     async def admin_orders(self, provider: str = "all", offset: int = 0, limit: int = 10) -> list[dict]:
-        where = "" if provider == "all" else (" AND status = 'pending'" if provider == "pending" else " AND provider = 'stars'" if provider == "stars" else " AND provider = 'rollypay_sbp'")
-        q = "SELECT o.*, u.username FROM orders o JOIN users u ON u.tg_id=o.tg_id WHERE 1=1" + where + " ORDER BY o.id DESC LIMIT " + ("$1 OFFSET $2" if self.is_pg else "? OFFSET ?")
+        provider_filter = "" if provider == "all" else (" WHERE status='pending'" if provider == "pending" else " WHERE provider='stars'" if provider == "stars" else " WHERE provider IN ('rollypay','rollypay_sbp')")
+        base = "SELECT o.id,o.tg_id,o.provider,o.amount,o.external_id,o.status,o.created_at,o.paid_at,u.username FROM orders o JOIN users u ON u.tg_id=o.tg_id UNION ALL SELECT p.id,p.user_id AS tg_id,p.provider,p.amount,p.external_id,p.status,p.created_at,p.paid_at,u.username FROM payments p JOIN users u ON u.tg_id=p.user_id"
+        q = "SELECT * FROM (" + base + ") AS payment_rows" + provider_filter + " ORDER BY id DESC LIMIT " + ("$1 OFFSET $2" if self.is_pg else "? OFFSET ?")
         if self.is_pg:
             async with self._pool.acquire() as conn: return [_norm_row(r) for r in await conn.fetch(q, limit, offset)]
         async with self._sqlite.execute(q, (limit, offset)) as cur: return [_norm_row(r) for r in await cur.fetchall()]
@@ -161,12 +192,18 @@ class Database:
         async with self._sqlite.execute(q, (limit, offset)) as cur: return [_norm_row(r) for r in await cur.fetchall()]
 
     async def admin_user_counts(self, tg_id: int) -> dict:
-        qs = {"scans":"SELECT COUNT(*) FROM analyses WHERE tg_id = ?", "payments":"SELECT COUNT(*) FROM orders WHERE tg_id = ? AND status='paid'", "invited":"SELECT COUNT(*) FROM users WHERE referrer_id = ?"}
+        qs = {"scans":"SELECT COUNT(*) FROM analyses WHERE tg_id = ?", "payments":"(SELECT COUNT(*) FROM orders WHERE tg_id = ? AND status='paid') + (SELECT COUNT(*) FROM payments WHERE user_id = ? AND status='paid')", "invited":"SELECT COUNT(*) FROM users WHERE referrer_id = ?"}
         if self.is_pg:
-            async with self._pool.acquire() as conn: return {k: await conn.fetchval(q.replace("?", "$1"), tg_id) for k,q in qs.items()}
+            out = {}
+            async with self._pool.acquire() as conn:
+                for k,q in qs.items():
+                    if k == "payments": out[k] = await conn.fetchval(q.replace("?", "$1", 1).replace("?", "$2", 1), tg_id, tg_id)
+                    else: out[k] = await conn.fetchval(q.replace("?", "$1"), tg_id)
+            return out
         out={}
         for k,q in qs.items():
-            async with self._sqlite.execute(q,(tg_id,)) as cur: out[k]=(await cur.fetchone())[0]
+            params=(tg_id,tg_id) if k == "payments" else (tg_id,)
+            async with self._sqlite.execute(q,params) as cur: out[k]=(await cur.fetchone())[0]
         return out
 
     async def broadcast_targets(self, unpaid_only: bool = False) -> list[int]:
@@ -524,6 +561,180 @@ class Database:
         else:
             await self._sqlite.execute("UPDATE support_tickets SET status = 'closed' WHERE id = ?", (ticket_id,))
             await self._sqlite.commit()
+
+    async def can_use_full_scan(self, user_id: int) -> str:
+        """Return 'pro', 'credit', 'limit', or 'paywall' without consuming access."""
+        if self.is_pg:
+            async with self._pool.acquire() as conn:
+                row = await conn.fetchrow(
+                    "SELECT credits, subscription_until > NOW() AS pro_active, "
+                    "(pro_scans_reset_date IS NULL OR pro_scans_reset_date < CURRENT_DATE) AS reset_due, "
+                    "pro_scans_today FROM users WHERE tg_id=$1", user_id)
+        else:
+            async with self._sqlite.execute(
+                "SELECT credits, (subscription_until > CURRENT_TIMESTAMP) AS pro_active, "
+                "(pro_scans_reset_date IS NULL OR pro_scans_reset_date < date('now')) AS reset_due, "
+                "pro_scans_today FROM users WHERE tg_id=?", (user_id,)) as cur:
+                row = await cur.fetchone()
+        if not row:
+            return "paywall"
+        if bool(row["pro_active"]):
+            return "limit" if not bool(row["reset_due"]) and int(row["pro_scans_today"]) >= PRO_DAILY_LIMIT else "pro"
+        return "credit" if int(row["credits"]) > 0 else "paywall"
+
+    async def consume_full_scan(self, user_id: int, analysis_id: Optional[int] = None) -> str:
+        """Atomically consume one PRO allowance or one paid credit and unlock a scan."""
+        if self.is_pg:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    if analysis_id is not None:
+                        an = await conn.fetchrow("SELECT tg_id,is_unlocked FROM analyses WHERE id=$1 FOR UPDATE", analysis_id)
+                        if not an or int(an["tg_id"]) != int(user_id): return "not_found"
+                        if an["is_unlocked"]: return "already_unlocked"
+                    pro = await conn.fetchrow(
+                        "UPDATE users SET pro_scans_today=CASE WHEN pro_scans_reset_date IS NULL OR pro_scans_reset_date<CURRENT_DATE THEN 1 ELSE pro_scans_today+1 END, "
+                        "pro_scans_reset_date=CURRENT_DATE WHERE tg_id=$1 AND subscription_until>NOW() AND "
+                        "(pro_scans_reset_date IS NULL OR pro_scans_reset_date<CURRENT_DATE OR pro_scans_today<$2) RETURNING tg_id",
+                        user_id, PRO_DAILY_LIMIT)
+                    source = "pro" if pro else None
+                    if not source:
+                        active = await conn.fetchval("SELECT subscription_until>NOW() FROM users WHERE tg_id=$1", user_id)
+                        if active: return "limit"
+                        credit = await conn.fetchrow("UPDATE users SET credits=credits-1 WHERE tg_id=$1 AND credits>0 RETURNING tg_id", user_id)
+                        if not credit: return "paywall"
+                        source = "credit"
+                    if analysis_id is not None:
+                        await conn.execute("UPDATE analyses SET is_unlocked=TRUE WHERE id=$1", analysis_id)
+                    return source
+        await self._sqlite.execute("BEGIN IMMEDIATE")
+        try:
+            if analysis_id is not None:
+                async with self._sqlite.execute("SELECT tg_id,is_unlocked FROM analyses WHERE id=?", (analysis_id,)) as cur:
+                    an = await cur.fetchone()
+                if not an or int(an["tg_id"]) != int(user_id):
+                    await self._sqlite.commit(); return "not_found"
+                if bool(an["is_unlocked"]):
+                    await self._sqlite.commit(); return "already_unlocked"
+            await self._sqlite.execute(
+                "UPDATE users SET pro_scans_today=CASE WHEN pro_scans_reset_date IS NULL OR pro_scans_reset_date<date('now') THEN 1 ELSE pro_scans_today+1 END, "
+                "pro_scans_reset_date=date('now') WHERE tg_id=? AND subscription_until>CURRENT_TIMESTAMP AND "
+                "(pro_scans_reset_date IS NULL OR pro_scans_reset_date<date('now') OR pro_scans_today<?)",
+                (user_id, PRO_DAILY_LIMIT))
+            async with self._sqlite.execute("SELECT changes()") as cur: used_pro = (await cur.fetchone())[0] > 0
+            if used_pro:
+                source = "pro"
+            else:
+                async with self._sqlite.execute("SELECT subscription_until>CURRENT_TIMESTAMP FROM users WHERE tg_id=?", (user_id,)) as cur:
+                    row = await cur.fetchone()
+                if row and bool(row[0]):
+                    await self._sqlite.commit(); return "limit"
+                cur = await self._sqlite.execute("UPDATE users SET credits=credits-1 WHERE tg_id=? AND credits>0", (user_id,))
+                if not cur.rowcount:
+                    await self._sqlite.commit(); return "paywall"
+                source = "credit"
+            if analysis_id is not None:
+                await self._sqlite.execute("UPDATE analyses SET is_unlocked=1 WHERE id=?", (analysis_id,))
+            await self._sqlite.commit()
+            return source
+        except Exception:
+            await self._sqlite.rollback()
+            raise
+
+    async def create_pending_payment(self, user_id: int, provider: str, external_id: str, tariff_code: str, amount: int, currency: str) -> int:
+        if self.is_pg:
+            async with self._pool.acquire() as conn:
+                return await conn.fetchval("INSERT INTO payments(user_id,provider,external_id,tariff_code,amount,currency,status) VALUES($1,$2,$3,$4,$5,$6,'pending') RETURNING id", user_id,provider,external_id,tariff_code,amount,currency)
+        cur = await self._sqlite.execute("INSERT INTO payments(user_id,provider,external_id,tariff_code,amount,currency,status) VALUES(?,?,?,?,?,?,'pending')", (user_id,provider,external_id,tariff_code,amount,currency))
+        await self._sqlite.commit(); return cur.lastrowid
+
+    async def set_payment_external_id(self, payment_id: int, external_id: str):
+        if self.is_pg:
+            async with self._pool.acquire() as conn: await conn.execute("UPDATE payments SET external_id=$2 WHERE id=$1 AND status='pending'", payment_id, external_id)
+        else:
+            await self._sqlite.execute("UPDATE payments SET external_id=? WHERE id=? AND status='pending'", (external_id,payment_id)); await self._sqlite.commit()
+
+    async def get_payment(self, provider: str, external_id: str) -> Optional[dict]:
+        if self.is_pg:
+            async with self._pool.acquire() as conn: return _norm_row(await conn.fetchrow("SELECT * FROM payments WHERE provider=$1 AND external_id=$2", provider, external_id))
+        async with self._sqlite.execute("SELECT * FROM payments WHERE provider=? AND external_id=?", (provider,external_id)) as cur: return _norm_row(await cur.fetchone())
+
+    async def get_payment_by_id(self, payment_id: int) -> Optional[dict]:
+        if self.is_pg:
+            async with self._pool.acquire() as conn: return _norm_row(await conn.fetchrow("SELECT * FROM payments WHERE id=$1", payment_id))
+        async with self._sqlite.execute("SELECT * FROM payments WHERE id=?", (payment_id,)) as cur: return _norm_row(await cur.fetchone())
+
+    async def latest_paid_tariff(self, user_id: int) -> Optional[str]:
+        if self.is_pg:
+            async with self._pool.acquire() as conn: return await conn.fetchval("SELECT tariff_code FROM payments WHERE user_id=$1 AND status='paid' ORDER BY paid_at DESC LIMIT 1", user_id)
+        async with self._sqlite.execute("SELECT tariff_code FROM payments WHERE user_id=? AND status='paid' ORDER BY paid_at DESC LIMIT 1", (user_id,)) as cur:
+            row = await cur.fetchone(); return row[0] if row else None
+
+    async def grant_tariff(self, user_id: int, tariff_code: str, provider: str, external_id: str, amount: int, currency: str) -> bool:
+        tariff = TARIFFS.get(tariff_code)
+        expected_currency = "XTR" if provider == "stars" else "RUB"
+        expected_amount = tariff["stars"] if tariff and provider == "stars" else tariff["rub"] if tariff else None
+        if not tariff or provider not in ("stars", "rollypay") or currency != expected_currency or amount != expected_amount or not external_id:
+            return False
+        if self.is_pg:
+            async with self._pool.acquire() as conn:
+                async with conn.transaction():
+                    existing = await conn.fetchrow("SELECT id,user_id,tariff_code,amount,currency,status FROM payments WHERE provider=$1 AND external_id=$2 FOR UPDATE", provider, external_id)
+                    if existing:
+                        if int(existing["user_id"]) != int(user_id) or existing["tariff_code"] != tariff_code or int(existing["amount"]) != amount or existing["currency"] != currency: return False
+                        if existing["status"] == "paid": return False
+                        await conn.execute("UPDATE payments SET status='paid',paid_at=NOW() WHERE id=$1", existing["id"])
+                    else:
+                        inserted = await conn.fetchval("INSERT INTO payments(user_id,provider,external_id,tariff_code,amount,currency,status,paid_at) VALUES($1,$2,$3,$4,$5,$6,'paid',NOW()) ON CONFLICT(provider,external_id) DO NOTHING RETURNING id", user_id,provider,external_id,tariff_code,amount,currency)
+                        if not inserted: return False
+                    if tariff_code == "pro_30d":
+                        await conn.execute("UPDATE users SET subscription_until=GREATEST(COALESCE(subscription_until,NOW()),NOW())+($2 * INTERVAL '1 day') WHERE tg_id=$1", user_id, int(tariff["subscription_days"]))
+                    else:
+                        await conn.execute("UPDATE users SET credits=credits+$2 WHERE tg_id=$1", user_id, tariff["credits"])
+                    return True
+        await self._sqlite.execute("BEGIN IMMEDIATE")
+        try:
+            async with self._sqlite.execute("SELECT id,user_id,tariff_code,amount,currency,status FROM payments WHERE provider=? AND external_id=?", (provider,external_id)) as cur: existing = await cur.fetchone()
+            if existing:
+                if int(existing["user_id"]) != int(user_id) or existing["tariff_code"] != tariff_code or int(existing["amount"]) != amount or existing["currency"] != currency or existing["status"] == "paid":
+                    await self._sqlite.commit(); return False
+                await self._sqlite.execute("UPDATE payments SET status='paid',paid_at=CURRENT_TIMESTAMP WHERE id=?", (existing["id"],))
+            else:
+                cur = await self._sqlite.execute("INSERT OR IGNORE INTO payments(user_id,provider,external_id,tariff_code,amount,currency,status,paid_at) VALUES(?,?,?,?,?,?,'paid',CURRENT_TIMESTAMP)", (user_id,provider,external_id,tariff_code,amount,currency))
+                if not cur.rowcount: await self._sqlite.commit(); return False
+            if tariff_code == "pro_30d":
+                modifier=f"+{int(tariff['subscription_days'])} days"
+                await self._sqlite.execute("UPDATE users SET subscription_until=CASE WHEN subscription_until IS NULL OR subscription_until<CURRENT_TIMESTAMP THEN datetime('now',?) ELSE datetime(subscription_until,?) END WHERE tg_id=?", (modifier,modifier,user_id))
+            else:
+                await self._sqlite.execute("UPDATE users SET credits=credits+? WHERE tg_id=?", (tariff["credits"],user_id))
+            await self._sqlite.commit(); return True
+        except Exception:
+            await self._sqlite.rollback(); raise
+
+    async def tariff_revenue(self) -> dict:
+        q = "SELECT tariff_code,currency,COUNT(*) AS count,COALESCE(SUM(amount),0) AS total FROM payments WHERE status='paid' GROUP BY tariff_code,currency"
+        if self.is_pg:
+            async with self._pool.acquire() as conn: rows = await conn.fetch(q)
+        else:
+            async with self._sqlite.execute(q) as cur: rows = await cur.fetchall()
+        return {(r["tariff_code"],r["currency"]): {"count":r["count"],"total":r["total"]} for r in rows}
+
+    async def admin_add_credits(self, user_id: int, amount: int):
+        if self.is_pg:
+            async with self._pool.acquire() as conn: await conn.execute("UPDATE users SET credits=credits+$2 WHERE tg_id=$1", user_id, amount)
+        else:
+            await self._sqlite.execute("UPDATE users SET credits=credits+? WHERE tg_id=?", (amount,user_id)); await self._sqlite.commit()
+
+    async def admin_add_pro_days(self, user_id: int, days: int):
+        if self.is_pg:
+            async with self._pool.acquire() as conn: await conn.execute("UPDATE users SET subscription_until=GREATEST(COALESCE(subscription_until,NOW()),NOW())+($2 * INTERVAL '1 day') WHERE tg_id=$1", user_id, days)
+        else:
+            await self._sqlite.execute("UPDATE users SET subscription_until=CASE WHEN subscription_until IS NULL OR subscription_until<CURRENT_TIMESTAMP THEN datetime('now',?) ELSE datetime(subscription_until,?) END WHERE tg_id=?", (f"+{days} days",f"+{days} days",user_id)); await self._sqlite.commit()
+
+    async def admin_reset_balance(self, user_id: int):
+        if self.is_pg:
+            async with self._pool.acquire() as conn: await conn.execute("UPDATE users SET credits=0,subscription_until=NULL,pro_scans_today=0,pro_scans_reset_date=NULL WHERE tg_id=$1", user_id)
+        else:
+            await self._sqlite.execute("UPDATE users SET credits=0,subscription_until=NULL,pro_scans_today=0,pro_scans_reset_date=NULL WHERE tg_id=?", (user_id,)); await self._sqlite.commit()
 
     async def get_stats(self) -> dict:
         queries = {

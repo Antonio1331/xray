@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from urllib.parse import quote
+from uuid import uuid4
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
@@ -23,9 +24,9 @@ from aiogram.types import (
 
 from ai_service import analyze_photo, is_photo_allowed, PhotoModerationUnavailable
 from card import generate_xray_card
-from config import config
+from config import config, TARIFFS, PRO_DAILY_LIMIT
 from db import db
-from payments.rollypay import create_sbp_invoice
+from payments.rollypay import create_sbp_invoice, create_tariff_invoice
 from security import ImageValidationError, RateLimiter, esc, parse_ref_id, sanitize_image
 from web_server import build_web_app
 
@@ -55,13 +56,13 @@ class AdminState(StatesGroup):
     broadcast_content = State()
 
 def reply_menu(user_id: int) -> ReplyKeyboardMarkup:
-    rows = [[KeyboardButton(text="⚡ Сканировать фото")], [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Бонусы")], [KeyboardButton(text="📊 История"), KeyboardButton(text="💬 Поддержка")], [KeyboardButton(text="📄 Документы")]]
+    rows = [[KeyboardButton(text="⚡ Сканировать фото")], [KeyboardButton(text="👤 Профиль"), KeyboardButton(text="🎁 Бонусы")], [KeyboardButton(text="📊 История"), KeyboardButton(text="💎 Тарифы")], [KeyboardButton(text="💬 Поддержка"), KeyboardButton(text="📄 Документы")]]
     if config.admin_id and user_id == config.admin_id:
         rows.append([KeyboardButton(text="🛠 Админка")])
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 def menu_inline() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚡ Сканировать фото", callback_data="scan_help")], [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"), InlineKeyboardButton(text="🎁 Бонусы", callback_data="bonuses")], [InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="💬 Поддержка", callback_data="support")], [InlineKeyboardButton(text="📄 Документы", callback_data="documents")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⚡ Сканировать фото", callback_data="scan_help")], [InlineKeyboardButton(text="👤 Профиль", callback_data="profile"), InlineKeyboardButton(text="🎁 Бонусы", callback_data="bonuses")], [InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="💎 Тарифы", callback_data="tariffs:0")], [InlineKeyboardButton(text="💬 Поддержка", callback_data="support"), InlineKeyboardButton(text="📄 Документы", callback_data="documents")]])
 
 OFFER_TEXT = ("<b>Оферта и условия</b>\n\nСервис предоставляет развлекательно-информационный анализ стиля по фотографии. Бесплатная карточка содержит краткий результат; оплата открывает полный цифровой разбор. Возврат возможен при техническом сбое, если отчёт не доставлен. Отправляя фото, вы подтверждаете право на его передачу для анализа. Поддержка доступна через кнопку «💬 Поддержка».")
 
@@ -72,7 +73,7 @@ def documents_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
 
 def profile_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="📄 Документы", callback_data="documents")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="💎 Тарифы", callback_data="tariffs:0")], [InlineKeyboardButton(text="📄 Документы", callback_data="documents")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
 
 async def require_terms(user_id: int, chat_id: int) -> bool:
     if await db.accepted_terms(user_id): return True
@@ -108,18 +109,9 @@ def paywall_kb(analysis_id: int, tg_id: int, invited_count: int, free_unlocks: i
                 callback_data=f"unlock_free:{analysis_id}",
             )
         ])
-    rows.append([
-        InlineKeyboardButton(
-            text=f"⭐ Открыть за {config.stars_price} Stars",
-            callback_data=f"pay_stars:{analysis_id}",
-        )
-    ])
-    rows.append([
-        InlineKeyboardButton(
-            text=f"🇷🇺 Оплатить по СБП ({config.sbp_price_rub} ₽)",
-            callback_data=f"pay_sbp:{analysis_id}",
-        )
-    ])
+    rows.append([InlineKeyboardButton(text="🔓 Открыть полный разбор", callback_data=f"full_scan:{analysis_id}")])
+    for code, tariff in TARIFFS.items():
+        rows.append([InlineKeyboardButton(text=f"{tariff['title']} — {tariff['rub']} ₽ / {tariff['stars']} ⭐", callback_data=f"tariff:{code}:{analysis_id}")])
     rows.append([
         InlineKeyboardButton(
             text=f"👥 Открыть за 2 друзей ({progress}/2)",
@@ -127,6 +119,73 @@ def paywall_kb(analysis_id: int, tg_id: int, invited_count: int, free_unlocks: i
         )
     ])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tariff_menu_kb(analysis_id: int = 0) -> InlineKeyboardMarkup:
+    rows = []
+    for code, tariff in TARIFFS.items():
+        title = f"{tariff['title']} — {tariff['rub']} ₽ / {tariff['stars']} ⭐"
+        rows.append([InlineKeyboardButton(text=title, callback_data=f"tariff:{code}:{analysis_id}")])
+    rows.append([InlineKeyboardButton(text="⬅️ К результату" if analysis_id else "⬅️ В меню", callback_data=f"tariffback:{analysis_id}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def tariff_payment_kb(code: str, analysis_id: int = 0) -> InlineKeyboardMarkup:
+    tariff = TARIFFS[code]
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Оплатить картой / СБП ({tariff['rub']} ₽)", callback_data=f"tariffpay:rollypay:{code}:{analysis_id}")],
+        [InlineKeyboardButton(text=f"Оплатить Stars ({tariff['stars']} ⭐)", callback_data=f"tariffpay:stars:{code}:{analysis_id}")],
+        [InlineKeyboardButton(text="⬅️ Назад к тарифам", callback_data=f"tariffs:{analysis_id}")],
+    ])
+
+
+def account_status(user: dict) -> str:
+    until = user.get("subscription_until")
+    if until:
+        try:
+            from datetime import datetime
+            value = until if isinstance(until, datetime) else datetime.fromisoformat(str(until))
+            now = datetime.now(value.tzinfo) if value.tzinfo else datetime.now()
+            until_text = value.strftime("%d.%m.%Y") if value > now else "не активна"
+        except ValueError:
+            until_text = esc(until)
+    else:
+        until_text = "не активна"
+    return f"Доступно разборов: <b>{int(user.get('credits') or 0)}</b>\nPRO-подписка: <b>{until_text}</b>"
+
+
+async def main_menu_text(user_id: int) -> str:
+    return "<b>РЕНТГЕН // AI</b>\nВыбери действие или отправь фото.\n\n" + account_status(await db.get_user(user_id))
+
+
+async def open_full_scan(chat_id: int, user_id: int, analysis_id: int):
+    analysis = await db.get_analysis(analysis_id)
+    if not analysis or int(analysis["tg_id"]) != int(user_id):
+        await bot.send_message(chat_id, "Скан не найден.")
+        return
+    if analysis["is_unlocked"]:
+        await send_full_report(chat_id, analysis_id)
+        return
+    access = await db.can_use_full_scan(user_id)
+    if access == "limit":
+        await bot.send_message(chat_id, f"Дневной лимит PRO — {PRO_DAILY_LIMIT} полных разборов — достигнут. Он обновится завтра.", reply_markup=tariff_menu_kb(analysis_id))
+        return
+    if access == "paywall":
+        await bot.send_message(chat_id, "Баланс разборов закончился. Выбери тариф:", reply_markup=tariff_menu_kb(analysis_id))
+        return
+    result = await db.consume_full_scan(user_id, analysis_id)
+    if result == "already_unlocked":
+        await send_full_report(chat_id, analysis_id)
+    elif result in ("pro", "credit"):
+        await send_full_report(chat_id, analysis_id)
+        if result == "credit" and await db.latest_paid_tariff(user_id) == "single":
+            await bot.send_message(chat_id, "В следующий раз выгоднее взять 5 разборов за 199 ₽ (экономия около 20%).", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💎 Посмотреть тарифы", callback_data="tariffs:0")]]))
+    elif result == "limit":
+        await bot.send_message(chat_id, f"Дневной лимит PRO — {PRO_DAILY_LIMIT} полных разборов — достигнут. Он обновится завтра.", reply_markup=tariff_menu_kb(analysis_id))
+    elif result == "paywall":
+        await bot.send_message(chat_id, "Баланс разборов закончился. Выбери тариф:", reply_markup=tariff_menu_kb(analysis_id))
+    else:
+        await bot.send_message(chat_id, "Скан не найден.")
 
 
 async def send_full_report(chat_id: int, analysis_id: int):
@@ -174,12 +233,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
         await message.answer("<b>Добро пожаловать в РЕНТГЕН // AI</b>\n\nМы анализируем стиль по фото. Полный разбор — платная цифровая услуга; детали и условия доступны в оферте. Чтобы продолжить, ознакомьтесь и примите условия.", reply_markup=consent_kb())
         await message.answer("Меню появится после принятия условий.", reply_markup=reply_menu(message.from_user.id))
         return
-    await message.answer(
-        "\n"
-        "Отправь 1 фото (селфи или в полный рост) — получишь карточку с оценкой стиля, света и типажа.\n\n"
-        f"<i>Полный план улучшений: {config.sbp_price_rub} ₽ (СБП) или {config.stars_price} Stars.</i>",
-        reply_markup=menu_inline(),
-    )
+    await message.answer(await main_menu_text(message.from_user.id), reply_markup=menu_inline())
     await message.answer("Выбери действие ниже или отправь фото.", reply_markup=reply_menu(message.from_user.id))
 
 @dp.callback_query(F.data == "offer_read")
@@ -195,7 +249,7 @@ async def offer_back(callback: types.CallbackQuery):
 @dp.callback_query(F.data == "offer_accept")
 async def offer_accept(callback: types.CallbackQuery):
     await db.accept_terms(callback.from_user.id)
-    await callback.message.edit_text("\nОтправь фото для краткой оценки образа.", reply_markup=menu_inline())
+    await callback.message.edit_text(await main_menu_text(callback.from_user.id), reply_markup=menu_inline())
     await callback.message.answer("Меню", reply_markup=reply_menu(callback.from_user.id))
     await callback.answer("Условия приняты")
 
@@ -222,6 +276,7 @@ async def _send_profile(tg_id: int, username: str | None, chat_id: int):
         chat_id=chat_id,
         text=(
             "<b>Твой профиль</b>\n\n"
+            f"{account_status(user)}\n\n"
             f"Приглашено друзей: <b>{user['invited_count']}</b>\n"
             f"Бесплатных открытий: <b>{user['free_unlocks']}</b>\n"
             f"Реферальная ссылка:\n<code>{esc(ref_link)}</code>\n\n"
@@ -472,6 +527,114 @@ async def unlock_free(callback: types.CallbackQuery):
         await callback.answer("Скан не найден.", show_alert=True)
 
 
+def edit_text_or_caption(message: types.Message, text: str, keyboard: InlineKeyboardMarkup):
+    if message.photo:
+        return message.edit_caption(caption=text, reply_markup=keyboard)
+    return message.edit_text(text=text, reply_markup=keyboard)
+
+
+@dp.callback_query(F.data.startswith("full_scan:"))
+async def cb_full_scan(callback: types.CallbackQuery):
+    if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
+    raw = callback.data.split(":", 1)[1]
+    if not raw.isdigit(): await callback.answer("Некорректный скан", show_alert=True); return
+    await callback.answer()
+    await open_full_scan(callback.message.chat.id, callback.from_user.id, int(raw))
+
+
+@dp.callback_query(F.data.startswith("tariffs:"))
+async def cb_tariffs(callback: types.CallbackQuery):
+    if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
+    raw = callback.data.split(":", 1)[1]
+    analysis_id = int(raw) if raw.isdigit() else 0
+    await edit_text_or_caption(callback.message, "<b>Тарифы</b>\nВыбери подходящий вариант доступа.", tariff_menu_kb(analysis_id))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tariffback:"))
+async def cb_tariff_back(callback: types.CallbackQuery):
+    raw = callback.data.split(":", 1)[1]
+    analysis_id = int(raw) if raw.isdigit() else 0
+    if analysis_id:
+        row = await db.get_analysis(analysis_id)
+        user = await db.get_user(callback.from_user.id)
+        if row and row["tg_id"] == callback.from_user.id:
+            caption = (f"<b>Вердикт готов:</b> {float(row['score']):.1f} / 10 (потенциал {float(row['potential']):.1f})\nТипаж: <b>{esc(row['archetype'])}</b>\n\nПолный разбор можно открыть или позвать 2 друзей 👇")
+            await callback.message.edit_caption(caption=caption, reply_markup=paywall_kb(analysis_id, callback.from_user.id, user["invited_count"], user["free_unlocks"]))
+    else:
+        await callback.message.edit_text("<b>РЕНТГЕН // AI</b>\nВыбери действие или отправь фото.", reply_markup=menu_inline())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tariff:"))
+async def cb_tariff(callback: types.CallbackQuery):
+    if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or parts[1] not in TARIFFS or not parts[2].isdigit(): await callback.answer("Тариф не найден", show_alert=True); return
+    code, analysis_id = parts[1], int(parts[2])
+    tariff = TARIFFS[code]
+    await edit_text_or_caption(callback.message, f"<b>{esc(tariff['title'])}</b>\nВыбери способ оплаты.", tariff_payment_kb(code, analysis_id))
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tariffpay:"))
+async def cb_tariff_pay(callback: types.CallbackQuery):
+    if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
+    parts = callback.data.split(":")
+    if len(parts) != 4 or parts[1] not in ("rollypay", "stars") or parts[2] not in TARIFFS or not parts[3].isdigit():
+        await callback.answer("Некорректный тариф", show_alert=True); return
+    provider, code, analysis_id = parts[1], parts[2], int(parts[3])
+    tariff = TARIFFS[code]
+    if provider == "stars":
+        await bot.send_invoice(
+            chat_id=callback.from_user.id,
+            title=f"РЕНТГЕН // AI — {tariff['title']}",
+            description=f"Покупка тарифа «{tariff['title']}»",
+            payload=f"{code}:{callback.from_user.id}:{uuid4().hex[:8]}",
+            provider_token="",
+            currency="XTR",
+            prices=[LabeledPrice(label=tariff["title"], amount=tariff["stars"])],
+        )
+        await callback.answer()
+        return
+    pending_ref = f"pending_{uuid4().hex}"
+    payment_id = await db.create_pending_payment(callback.from_user.id, "rollypay", pending_ref, code, tariff["rub"], "RUB")
+    try:
+        invoice = await create_tariff_invoice(payment_id, code, f"Тариф {tariff['title']}", callback.from_user.id)
+        await db.set_payment_external_id(payment_id, invoice.external_id)
+    except Exception as exc:
+        logger.exception("RollyPay tariff invoice creation failed for payment %s", payment_id)
+        await callback.answer("СБП временно недоступна. Выбери Stars.", show_alert=True)
+        return
+    if invoice.is_mock:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить оплату (RollyPay TEST)", callback_data=f"tariffmock:{payment_id}")], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
+        await edit_text_or_caption(callback.message, f"<b>Счёт RollyPay TEST</b>\nТариф: {esc(tariff['title'])}\nСумма: {tariff['rub']} ₽\n\nТестовая заглушка оплаты.", kb)
+    elif invoice.pay_url:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Оплатить ({tariff['rub']} ₽)", url=invoice.pay_url)], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
+        await edit_text_or_caption(callback.message, f"<b>Счёт RollyPay</b>\nТариф: {esc(tariff['title'])}\nСумма: {tariff['rub']} ₽", kb)
+    else:
+        await callback.message.answer("RollyPay не вернул ссылку на оплату.")
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("tariffmock:"))
+async def cb_tariff_mock(callback: types.CallbackQuery):
+    if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
+    if not config.rollypay_mock_mode:
+        await callback.answer("Тестовый режим отключён", show_alert=True); return
+    raw = callback.data.split(":", 1)[1]
+    if not raw.isdigit(): await callback.answer("Некорректный платёж", show_alert=True); return
+    payment = await db.get_payment_by_id(int(raw))
+    if not payment or payment["user_id"] != callback.from_user.id:
+        await callback.answer("Платёж не найден", show_alert=True); return
+    granted = await db.grant_tariff(payment["user_id"], payment["tariff_code"], "rollypay", payment["external_id"], payment["amount"], payment["currency"])
+    if granted:
+        await edit_text_or_caption(callback.message, "Оплата подтверждена.\n" + account_status(await db.get_user(callback.from_user.id)), InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]))
+        await callback.answer("Тариф активирован")
+    else:
+        await callback.answer("Платёж уже обработан или не прошёл проверку", show_alert=True)
+
+
 @dp.callback_query(F.data.startswith("pay_stars:"))
 async def pay_stars(callback: types.CallbackQuery):
     if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
@@ -503,6 +666,14 @@ async def pay_stars(callback: types.CallbackQuery):
 @dp.pre_checkout_query()
 async def process_pre_checkout(query: PreCheckoutQuery):
     parts = (query.invoice_payload or "").split(":")
+    if len(parts) == 3 and parts[0] in TARIFFS:
+        tariff_code, owner_id, nonce = parts
+        tariff = TARIFFS[tariff_code]
+        if not owner_id.isdigit() or len(nonce) != 8 or int(owner_id) != query.from_user.id or query.currency != "XTR" or query.total_amount != tariff["stars"]:
+            await query.answer(ok=False, error_message="Параметры тарифа не совпали.")
+            return
+        await query.answer(ok=True)
+        return
     if len(parts) != 3 or parts[0] != "xray" or not parts[1].isdigit() or not parts[2].isdigit():
         await query.answer(ok=False, error_message="Некорректные данные платежа.")
         return
@@ -527,6 +698,16 @@ async def process_pre_checkout(query: PreCheckoutQuery):
 async def on_successful_payment(message: types.Message):
     sp = message.successful_payment
     parts = (sp.invoice_payload or "").split(":")
+    if len(parts) == 3 and parts[0] in TARIFFS and parts[1].isdigit() and int(parts[1]) == message.from_user.id:
+        tariff = TARIFFS[parts[0]]
+        if sp.currency != "XTR" or sp.total_amount != tariff["stars"]:
+            logger.error("Stars tariff payment mismatch for user %s", message.from_user.id)
+            await message.answer("Не удалось подтвердить параметры оплаты. Напиши в поддержку и приложи чек.")
+            return
+        created = await db.grant_tariff(message.from_user.id, parts[0], "stars", sp.telegram_payment_charge_id, sp.total_amount, "XTR")
+        if created:
+            await message.answer("Оплата получена.\n" + account_status(await db.get_user(message.from_user.id)), reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]))
+        return
     if len(parts) != 3 or parts[0] != "xray" or not parts[1].isdigit():
         logger.warning("Unexpected payment payload: %s", sp.invoice_payload)
         return
@@ -540,6 +721,14 @@ async def on_successful_payment(message: types.Message):
     )
     if created:
         await send_full_report(message.chat.id, analysis_id)
+
+
+async def on_tariff_paid(user_id: int, tariff_code: str):
+    tariff = TARIFFS.get(tariff_code)
+    if not tariff:
+        return
+    user = await db.get_user(user_id)
+    await bot.send_message(user_id, f"Оплата за тариф «{esc(tariff['title'])}» подтверждена.\n{account_status(user)}", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history")], [InlineKeyboardButton(text="💎 Тарифы", callback_data="tariffs:0")]]))
 
 
 @dp.callback_query(F.data.startswith("pay_sbp:"))
@@ -653,6 +842,8 @@ async def fallback_message(message: types.Message):
         await start_support_message(message, dp.fsm.get_context(bot=bot, chat_id=message.chat.id, user_id=message.from_user.id))
     elif txt == "📄 Документы":
         await message.answer("<b>Документы</b>\nОфициальные условия сервиса и политика обработки данных.", reply_markup=documents_kb())
+    elif txt == "💎 Тарифы":
+        if await require_terms(message.from_user.id, message.chat.id): await message.answer("<b>Тарифы</b>\nВыбери подходящий вариант доступа.", reply_markup=tariff_menu_kb())
     elif txt == "🛠 Админка":
         if config.admin_id and message.from_user.id == config.admin_id: await show_admin(message.chat.id)
     else:
@@ -681,7 +872,7 @@ async def show_bonuses(chat_id, tg_id):
 @dp.callback_query(F.data == "menu")
 async def cb_menu(callback):
     if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
-    await callback.message.edit_text("Выбери действие или отправь фото.", reply_markup=menu_inline()); await callback.answer()
+    await callback.message.edit_text(await main_menu_text(callback.from_user.id), reply_markup=menu_inline()); await callback.answer()
 
 @dp.callback_query(F.data == "scan_help")
 async def cb_scan_help(callback):
@@ -701,8 +892,8 @@ async def cb_history_open(callback):
     row=await db.get_analysis(int(raw))
     if not row or row['tg_id'] != callback.from_user.id: await callback.answer("Скан не найден", show_alert=True); return
     if row['is_unlocked']: await callback.answer(); await send_full_report(callback.message.chat.id, int(raw)); return
-    user=await db.get_user(callback.from_user.id)
-    await callback.message.edit_text(f"Скан #{raw} • {row['score']:.1f}/10", reply_markup=paywall_kb(int(raw), callback.from_user.id, user['invited_count'], user['free_unlocks'])); await callback.answer()
+    await callback.answer()
+    await open_full_scan(callback.message.chat.id, callback.from_user.id, int(raw))
 
 @dp.callback_query(F.data == "bonuses")
 async def cb_bonuses(callback):
@@ -718,7 +909,12 @@ async def show_admin(chat_id): await bot.send_message(chat_id,"<b>Админ-п�
 
 async def admin_stats_text():
     s=await db.admin_stats(); users=s['users'] or 0; conv=(s['payers']*100/users) if users else 0
-    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\nБесплатные открытия: {s['free']}\nТикеты: { (await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | RollyPay: {'MOCK' if config.rollypay_mock_mode else 'LIVE'}")
+    tariff_stats=await db.tariff_revenue()
+    revenue_lines=[]
+    for code,tariff in TARIFFS.items():
+        rub=tariff_stats.get((code,"RUB"),{"count":0,"total":0}); stars=tariff_stats.get((code,"XTR"),{"count":0,"total":0})
+        revenue_lines.append(f"{esc(tariff['title'])}: {rub['count']} покупок / {rub['total']} ₽; {stars['count']} / {stars['total']} ⭐")
+    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | RollyPay: {'MOCK' if config.rollypay_mock_mode else 'LIVE'}")
 
 @dp.message(Command("admin"))
 async def cmd_admin(message):
@@ -756,6 +952,9 @@ async def admin_callback(callback: types.CallbackQuery, state: FSMContext):
             except Exception: errors+=1
         await state.clear(); await callback.message.edit_text(f"Рассылка завершена. Доставлено: {delivered}. Ошибок: {errors}.",reply_markup=admin_kb())
     elif data[1] == "grant": await db.add_free_unlock(int(data[2]))
+    elif data[1] == "addcredits5": await db.admin_add_credits(int(data[2]),5); await callback.answer("Начислено 5 кредитов"); return
+    elif data[1] == "addpro30": await db.admin_add_pro_days(int(data[2]),30); await callback.answer("Добавлено 30 дней PRO"); return
+    elif data[1] == "resetbal": await db.admin_reset_balance(int(data[2])); await callback.answer("Баланс и PRO сброшены"); return
     elif data[1] == "uscan":
         tid=int(data[2]); rows=await db.get_user_history(tid,10); await callback.message.edit_text("\n".join(f"{'🔓' if x['is_unlocked'] else '🔒'} #{x['id']} {x['score']:.1f}/10" for x in rows) or "Сканов нет",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="⬅️ В админку",callback_data="adm:home")]]))
     await callback.answer()
@@ -766,7 +965,8 @@ async def admin_user_search(message, state):
     u=await db.find_user(message.text.strip())
     if not u: await message.answer("Пользователь не найден."); return
     c=await db.admin_user_counts(u['tg_id']); await state.update_data(target_id=u['tg_id'])
-    await message.answer(f"<b>Пользователь {u['tg_id']} @{esc(u.get('username') or '—')}</b>\nРегистрация: {esc(u['created_at'])}\nОферта: {'да' if u.get('terms_accepted') else 'нет'}\nПригласил: {esc(str(u.get('referrer_id') or '—'))}\nПриглашено: {c['invited']}\nБесплатных: {u['free_unlocks']}\nСканы: {c['scans']}\nОплаты: {c['payments']}",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 +1 бесплатный разбор",callback_data=f"adm:grant:{u['tg_id']}"),InlineKeyboardButton(text="📊 Его сканы",callback_data=f"adm:uscan:{u['tg_id']}")],[InlineKeyboardButton(text="⬅️ В админку",callback_data="adm:home")]]))
+    until=account_status(u)
+    await message.answer(f"<b>Пользователь {u['tg_id']} @{esc(u.get('username') or '—')}</b>\nРегистрация: {esc(u['created_at'])}\nОферта: {'да' if u.get('terms_accepted') else 'нет'}\nПригласил: {esc(str(u.get('referrer_id') or '—'))}\nПриглашено: {c['invited']}\nБесплатных открытий: {u['free_unlocks']}\n{until}\nPRO-сканов сегодня: {u.get('pro_scans_today',0)}\nСканы: {c['scans']}\nОплаты: {c['payments']}",reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="🎁 +1 бесплатный разбор",callback_data=f"adm:grant:{u['tg_id']}"),InlineKeyboardButton(text="➕ +5 разборов",callback_data=f"adm:addcredits5:{u['tg_id']}")],[InlineKeyboardButton(text="➕ +30 дней PRO",callback_data=f"adm:addpro30:{u['tg_id']}"),InlineKeyboardButton(text="🧹 Сбросить баланс",callback_data=f"adm:resetbal:{u['tg_id']}")],[InlineKeyboardButton(text="📊 Его сканы",callback_data=f"adm:uscan:{u['tg_id']}")],[InlineKeyboardButton(text="⬅️ В админку",callback_data="adm:home")]]))
 
 @dp.message(AdminState.ticket_reply, F.text)
 async def admin_ticket_reply(message,state):
@@ -794,7 +994,7 @@ async def fallback_dispatch(message: types.Message):
 
 
 async def _start_web_server() -> web.AppRunner:
-    app = build_web_app(on_paid=send_full_report)
+    app = build_web_app(on_paid=send_full_report, on_tariff_paid=on_tariff_paid)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, host=config.web_host, port=config.port)

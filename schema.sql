@@ -7,11 +7,19 @@ CREATE TABLE IF NOT EXISTS users (
     has_scanned BOOLEAN NOT NULL DEFAULT FALSE,
     terms_accepted BOOLEAN NOT NULL DEFAULT FALSE,
     terms_accepted_at TIMESTAMPTZ,
+    credits INTEGER NOT NULL DEFAULT 0,
+    subscription_until TIMESTAMPTZ,
+    pro_scans_today INTEGER NOT NULL DEFAULT 0,
+    pro_scans_reset_date DATE,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS terms_accepted_at TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_until TIMESTAMPTZ;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_scans_today INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_scans_reset_date DATE;
 
 CREATE TABLE IF NOT EXISTS analyses (
     id BIGSERIAL PRIMARY KEY,
@@ -37,6 +45,23 @@ CREATE TABLE IF NOT EXISTS orders (
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     paid_at TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS payments (
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,
+    provider TEXT NOT NULL CHECK (provider IN ('rollypay', 'stars')),
+    external_id TEXT NOT NULL,
+    tariff_code TEXT NOT NULL CHECK (tariff_code IN ('single', 'pack_5', 'pro_30d')),
+    amount INTEGER NOT NULL,
+    currency TEXT NOT NULL CHECK (currency IN ('RUB', 'XTR')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid')),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    paid_at TIMESTAMPTZ,
+    UNIQUE (provider, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_payments_user_created
+    ON payments(user_id, created_at DESC);
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_orders_external_unique
     ON orders(provider, external_id)
