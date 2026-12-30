@@ -158,7 +158,7 @@ def tariff_menu_kb(analysis_id: int = 0) -> InlineKeyboardMarkup:
 def tariff_payment_kb(code: str, analysis_id: int = 0) -> InlineKeyboardMarkup:
     tariff = TARIFFS[code]
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Оплатить картой / СБП ({tariff['rub']} ₽)", callback_data=f"tariffpay:platega:{code}:{analysis_id}")],
+        [InlineKeyboardButton(text="Оплатить", callback_data=f"tariffpay:platega:{code}:{analysis_id}")],
         [InlineKeyboardButton(text=f"Оплатить Stars ({tariff['stars']} ⭐)", callback_data=f"tariffpay:stars:{code}:{analysis_id}")],
         [InlineKeyboardButton(text="⬅️ Назад к тарифам", callback_data=f"tariffs:{analysis_id}")],
     ])
@@ -612,7 +612,7 @@ async def cb_tariff(callback: types.CallbackQuery):
     if len(parts) != 3 or parts[1] not in TARIFFS or not parts[2].isdigit(): await callback.answer("Тариф не найден", show_alert=True); return
     code, analysis_id = parts[1], int(parts[2])
     tariff = TARIFFS[code]
-    await edit_text_or_caption(callback.message, f"<b>{esc(tariff['title'])}</b>\n\n{TARIFFS_DESCRIPTION}\n\nВыбери способ оплаты.", tariff_payment_kb(code, analysis_id))
+    await edit_text_or_caption(callback.message, f"<b>{esc(tariff['title'])}</b>\nЦена: <b>{tariff['rub']} ₽</b> или <b>{tariff['stars']} ⭐</b>.\n\n{TARIFFS_DESCRIPTION}\n\nВыбери способ оплаты.", tariff_payment_kb(code, analysis_id))
     await callback.answer()
 
 
@@ -626,10 +626,13 @@ async def cb_tariff_pay(callback: types.CallbackQuery, state: FSMContext):
     tariff = TARIFFS[code]
     price = f"{tariff['rub']} ₽" if provider == "platega" else f"{tariff['stars']} ⭐"
     pay_method = "Platega" if provider == "platega" else "Telegram Stars"
-    await callback.message.answer(
-        f"Тариф «{esc(tariff['title'])}» — {price}.\n\n"
-        f"Оплата через {pay_method} пока недоступна. Попробуй позже.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+    await edit_text_or_caption(
+        callback.message,
+        f"<b>Страница оплаты</b>\n\n"
+        f"Тариф: <b>{esc(tariff['title'])}</b>\n"
+        f"Стоимость: <b>{price}</b>\n\n"
+        f"Оплата через {pay_method} пока недоступна.",
+        InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="⬅️ Назад к тарифам", callback_data=f"tariffs:{parts[3]}")],
             [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
         ]),
