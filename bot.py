@@ -28,7 +28,7 @@ from card import generate_xray_card
 from config import config, TARIFFS, ALL_TARIFFS, PRO_DAILY_LIMIT
 from db import db
 from payments.rollypay import create_sbp_invoice
-from payments.platega import create_platega_payment, PAYMENT_UNAVAILABLE_MESSAGE
+from payments.platega import create_platega_payment, PlategaPaymentResult, PAYMENT_UNAVAILABLE_MESSAGE
 from security import ImageValidationError, RateLimiter, esc, parse_ref_id, sanitize_image
 from web_server import build_web_app
 
@@ -141,7 +141,7 @@ def paywall_kb(analysis_id: int, tg_id: int, invited_count: int, free_unlocks: i
             )
         ])
     for code, tariff in TARIFFS.items():
-        rows.append([InlineKeyboardButton(text=f"Оплатить — {tariff['rub']} ₽", callback_data=f"tariff_buy:{code}:{analysis_id}")])
+        rows.append([InlineKeyboardButton(text=f"Выбрать: {tariff['title']} — {tariff['rub']} ₽", callback_data=f"tariff_select:{code}:{analysis_id}")])
     rows.append([
         InlineKeyboardButton(
             text=f"👥 Открыть за 2 друзей ({progress}/2)",
@@ -154,7 +154,7 @@ def paywall_kb(analysis_id: int, tg_id: int, invited_count: int, free_unlocks: i
 def tariff_menu_kb(analysis_id: int = 0) -> InlineKeyboardMarkup:
     rows = []
     for code, tariff in TARIFFS.items():
-        rows.append([InlineKeyboardButton(text=f"Оплатить — {tariff['rub']} ₽", callback_data=f"tariff_buy:{code}:{analysis_id}")])
+        rows.append([InlineKeyboardButton(text=f"{tariff['title']} — {tariff['rub']} ₽", callback_data=f"tariff_select:{code}:{analysis_id}")])
     rows.append([InlineKeyboardButton(text="⬅️ К результату" if analysis_id else "⬅️ В меню", callback_data=f"tariffback:{analysis_id}")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -168,41 +168,45 @@ def tariff_card_text(code: str) -> str:
     )
 
 
-def tariff_card_kb(code: str, analysis_id: int = 0) -> InlineKeyboardMarkup:
+@dp.callback_query(F.data.startswith("tariff_select:"))
+async def cb_tariff_select(callback: types.CallbackQuery):
+    if not await require_terms(callback.from_user.id, callback.message.chat.id):
+        await callback.answer()
+        return
+    parts = callback.data.split(":")
+    if len(parts) != 3 or parts[1] not in TARIFFS or not parts[2].isdigit():
+        await callback.answer("Тариф не найден", show_alert=True)
+        return
+    code, analysis_id = parts[1], int(parts[2])
+    if analysis_id:
+        analysis = await db.get_analysis(analysis_id)
+        if not analysis or int(analysis["tg_id"]) != callback.from_user.id:
+            await callback.answer("Скан не найден", show_alert=True)
+            return
     tariff = TARIFFS[code]
-    return InlineKeyboardMarkup(inline_keyboard=[[
-        InlineKeyboardButton(
-            text=f"Оплатить — {tariff['rub']} ₽",
-            callback_data=f"tariff_buy:{code}:{analysis_id}",
-        )
-    ]])
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"Оплатить — {tariff['rub']} ₽", callback_data=f"tariff_buy:{code}:{analysis_id}")],
+        [InlineKeyboardButton(text="⬅️ Назад к тарифам", callback_data=f"tariffs:{analysis_id}")],
+    ])
+    await edit_text_or_caption(callback.message, tariff_card_text(code), keyboard)
+    await callback.answer()
 
 
 async def show_tariff_cards(chat_id: int, analysis_id: int = 0, edit_message: types.Message | None = None):
-    intro = "<b>Тарифы</b>\nБазовая карточка-превью бесплатна и включает балл, потенциал и сильную сторону."
+    intro = (
+        "<b>Тарифы</b>\n"
+        "Базовая карточка-превью бесплатна: балл, потенциал и сильная сторона.\n\n"
+        "Платная услуга — полный AI-разбор стиля с 5 шагами улучшений и автоматической выдачей в боте.\n\n"
+        + "\n\n".join(
+            f"<b>{esc(TARIFFS[code]['title'])}</b> — {TARIFFS[code]['rub']} ₽ / {TARIFFS[code]['stars']} ⭐\n{TARIFF_DESCRIPTIONS[code]}"
+            for code in TARIFFS
+        )
+        + "\n\nВыбери тариф по цене:"
+    )
     if edit_message:
-        back_data = f"tariffback:{analysis_id}" if analysis_id else "menu"
-        await edit_text_or_caption(
-            edit_message,
-            intro,
-            InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="⬅️ Назад", callback_data=back_data)
-            ]]),
-        )
+        await edit_text_or_caption(edit_message, intro, tariff_menu_kb(analysis_id))
     else:
-        await bot.send_message(
-            chat_id,
-            intro,
-            reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")
-            ]]),
-        )
-    for code in TARIFFS:
-        await bot.send_message(
-            chat_id,
-            tariff_card_text(code),
-            reply_markup=tariff_card_kb(code, analysis_id),
-        )
+        await bot.send_message(chat_id, intro, reply_markup=tariff_menu_kb(analysis_id))
 
 
 def tariff_payment_kb(code: str, analysis_id: int = 0) -> InlineKeyboardMarkup:
@@ -500,7 +504,7 @@ async def cmd_stats(message: types.Message):
     s = await db.get_stats()
     mode_db = "Supabase/PostgreSQL" if config.is_postgres else "SQLite"
     mode_ai = "Gemini Vision" if config.gemini_api_key else "MOCK"
-    mode_pay = "заглушка"
+    mode_pay = "LIVE" if config.platega_enabled else "заглушка"
     await message.answer(
         "<b>Статистика X-RAY</b>\n\n"
         f"БД: <b>{mode_db}</b> | AI: <b>{mode_ai}</b> | Platega: <b>{mode_pay}</b>\n\n"
@@ -755,10 +759,32 @@ async def cb_platega_confirm(callback: types.CallbackQuery):
         await callback.answer("Сначала укажи email", show_alert=True)
         await begin_tariff_purchase(callback, dp.fsm.get_context(bot=bot, chat_id=callback.message.chat.id, user_id=callback.from_user.id), code, analysis_id)
         return
-    result = await create_platega_payment(
-        callback.from_user.id, code, tariff["rub"], user["email"],
-        f"Полный AI-разбор стиля — {tariff['title']}",
-    )
+    try:
+        payment_id = None
+        if config.platega_enabled and config.platega_merchant_id and config.platega_api_key:
+            payment_id = await db.create_pending_payment(
+                callback.from_user.id,
+                "platega",
+                f"pending_{uuid4().hex}",
+                code,
+                tariff["rub"],
+                "RUB",
+            )
+        result = await create_platega_payment(
+            callback.from_user.id, code, tariff["rub"], user["email"],
+            f"Полный AI-разбор стиля — {tariff['title']}",
+        )
+        if result.available and result.transaction_id and payment_id is not None:
+            await db.set_payment_external_id(payment_id, result.transaction_id)
+        elif result.available:
+            logger.error("Platega returned a payment but no local pending order was created")
+            result = PlategaPaymentResult(available=False, message="Не удалось подготовить заказ. Попробуйте позже.")
+    except Exception as exc:
+        logger.exception("Platega payment setup failed: %s", type(exc).__name__)
+        result = PlategaPaymentResult(
+            available=False,
+            message="Не удалось открыть оплату Platega. Попробуйте позже или обратитесь в поддержку.",
+        )
     if result.available and result.payment_url:
         kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Перейти к оплате", url=result.payment_url)]])
         await edit_text_or_caption(callback.message, f"Оплата тарифа «{esc(tariff['title'])}» — {tariff['rub']} ₽", kb)
@@ -1052,7 +1078,7 @@ async def admin_stats_text():
     for code,tariff in ALL_TARIFFS.items():
         rub=tariff_stats.get((code,"RUB"),{"count":0,"total":0}); stars=tariff_stats.get((code,"XTR"),{"count":0,"total":0})
         revenue_lines.append(f"{esc(tariff['title'])}: {rub['count']} покупок / {rub['total']} ₽; {stars['count']} / {stars['total']} ⭐")
-    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | Platega: заглушка")
+    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | Platega: {'LIVE' if config.platega_enabled else 'заглушка'}")
 
 @dp.message(Command("admin"))
 async def cmd_admin(message):
@@ -1147,9 +1173,10 @@ async def main():
 
     await db.init()
     logger.info(
-        "Database: %s | AI: %s | Platega checkout: unavailable placeholder",
+        "Database: %s | AI: %s | Platega checkout: %s",
         "Supabase/PostgreSQL" if config.is_postgres else f"SQLite ({config.sqlite_path})",
         config.gemini_model if config.gemini_api_key else "MOCK",
+        "LIVE" if config.platega_enabled else "stub",
     )
 
     await bot.set_my_commands([

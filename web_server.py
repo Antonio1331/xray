@@ -7,6 +7,7 @@ from aiohttp import web
 from config import config
 from db import db
 from payments.rollypay import verify_webhook_signature, TARIFF_ORDER_OFFSET
+from payments.platega import verify_platega_webhook
 
 logger = logging.getLogger(__name__)
 
@@ -88,7 +89,48 @@ def build_web_app(
 
         return web.json_response({"ok": True})
 
+    async def platega_webhook(request: web.Request) -> web.Response:
+        if not config.platega_enabled:
+            return web.json_response({"error": "platega_disabled"}, status=503)
+        if not verify_platega_webhook(request.headers):
+            logger.warning("Platega callback rejected: invalid credentials")
+            return web.json_response({"error": "invalid_credentials"}, status=403)
+        try:
+            payload = await request.json()
+            external_id = str(payload["id"])
+            status = str(payload["status"]).upper()
+            amount = Decimal(str(payload["amount"]))
+            currency = str(payload["currency"]).upper()
+            local_reference = str(payload.get("payload") or "")
+        except (KeyError, TypeError, ValueError, InvalidOperation, json.JSONDecodeError):
+            return web.json_response({"error": "invalid_payload"}, status=400)
+
+        if status != "CONFIRMED":
+            return web.json_response({"ok": True, "ignored": True})
+        payment = await db.get_payment("platega", external_id)
+        if not payment:
+            return web.json_response({"error": "payment_not_found"}, status=404)
+        expected_reference = f"{payment['user_id']}:{payment['tariff_code']}"
+        if local_reference != expected_reference:
+            return web.json_response({"error": "payment_reference_mismatch"}, status=400)
+        if currency != "RUB" or amount != Decimal(int(payment["amount"])):
+            logger.warning("Platega amount mismatch for payment #%s", payment["id"])
+            return web.json_response({"error": "amount_mismatch"}, status=400)
+
+        created = await db.grant_tariff(
+            int(payment["user_id"]),
+            payment["tariff_code"],
+            "platega",
+            external_id,
+            int(payment["amount"]),
+            "RUB",
+        )
+        if created and on_tariff_paid:
+            await on_tariff_paid(int(payment["user_id"]), payment["tariff_code"])
+        return web.json_response({"ok": True, "duplicate": not created})
+
     app.router.add_get("/", health)
     app.router.add_get("/health", health)
     app.router.add_post("/webhook/rollypay", rollypay_webhook)
+    app.router.add_post("/webhook/platega", platega_webhook)
     return app

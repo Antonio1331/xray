@@ -53,7 +53,7 @@ class Config:
     platega_merchant_id: str = os.getenv("PLATEGA_MERCHANT_ID", "").strip()
     platega_api_key: str = os.getenv("PLATEGA_API_KEY", "").strip()
     platega_webhook_secret: str = os.getenv("PLATEGA_WEBHOOK_SECRET", "").strip()
-    platega_api_url: str = os.getenv("PLATEGA_API_URL", "").strip()
+    platega_api_url: str = (os.getenv("PLATEGA_API_URL") or "https://api.payplatform.cc").strip().rstrip("/")
 
     web_host: str = os.getenv("WEB_HOST", "0.0.0.0").strip()
     port: int = int(os.getenv("PORT", "8080"))
