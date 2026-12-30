@@ -1,8 +1,6 @@
 import asyncio
 import logging
-import re
 from urllib.parse import quote
-from uuid import uuid4
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
@@ -18,7 +16,6 @@ from aiogram.types import (
     ErrorEvent,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    LabeledPrice,
     PreCheckoutQuery,
     ReplyKeyboardMarkup, KeyboardButton,
 )
@@ -28,7 +25,6 @@ from card import generate_xray_card
 from config import config, TARIFFS, ALL_TARIFFS, PRO_DAILY_LIMIT
 from db import db
 from payments.rollypay import create_sbp_invoice
-from payments.platega import create_platega_invoice
 from security import ImageValidationError, RateLimiter, esc, parse_ref_id, sanitize_image
 from web_server import build_web_app
 
@@ -50,9 +46,6 @@ support_limiter = RateLimiter(cooldown_sec=30)
 
 class SupportState(StatesGroup):
     waiting_message = State()
-
-class EmailState(StatesGroup):
-    waiting_email = State()
 
 class AdminState(StatesGroup):
     user_search = State()
@@ -100,7 +93,7 @@ def support_contact_text() -> str:
 TARIFFS_DESCRIPTION = (
     "Базовая карточка-превью — бесплатно: балл, потенциал и сильная сторона.\n\n"
     "Полный AI-разбор стиля по фото — разовая цифровая услуга: анализ света, кроя, цветов, ракурса и позы, плюс 5 шагов улучшений.\n"
-    "Тарифы: 1 разбор — 49 ₽ / 35 ⭐; 5 разборов — 199 ₽ / 130 ⭐; PRO на 30 дней — 499 ₽ / 320 ⭐. Оплата картой или СБП через Platega, либо Telegram Stars.\n"
+    "Тарифы: 1 разбор — 49 ₽ / 35 ⭐; 5 разборов — 199 ₽ / 130 ⭐; PRO на 30 дней — 499 ₽ / 320 ⭐ (до 20 разборов в день). Оплата картой или СБП через Platega, либо Telegram Stars.\n"
     "После подтверждения оплаты результат сразу выдаётся в боте."
 )
 
@@ -457,7 +450,7 @@ async def cmd_stats(message: types.Message):
     s = await db.get_stats()
     mode_db = "Supabase/PostgreSQL" if config.is_postgres else "SQLite"
     mode_ai = "Gemini Vision" if config.gemini_api_key else "MOCK"
-    mode_pay = "MOCK" if config.platega_mock_mode else "LIVE"
+    mode_pay = "заглушка"
     await message.answer(
         "<b>Статистика X-RAY</b>\n\n"
         f"БД: <b>{mode_db}</b> | AI: <b>{mode_ai}</b> | Platega: <b>{mode_pay}</b>\n\n"
@@ -629,122 +622,25 @@ async def cb_tariff_pay(callback: types.CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
     if len(parts) != 4 or parts[1] not in ("platega", "stars") or parts[2] not in TARIFFS or not parts[3].isdigit():
         await callback.answer("Некорректный тариф", show_alert=True); return
-    provider, code, analysis_id = parts[1], parts[2], int(parts[3])
+    provider, code = parts[1], parts[2]
     tariff = TARIFFS[code]
-    if provider == "stars":
-        await bot.send_invoice(
-            chat_id=callback.from_user.id,
-            title=f"РЕНТГЕН // AI — {tariff['title']}",
-            description=f"{TARIFFS_DESCRIPTION[:240]}",
-            payload=f"{code}:{callback.from_user.id}:{uuid4().hex[:8]}",
-            provider_token="",
-            currency="XTR",
-            prices=[LabeledPrice(label=tariff["title"], amount=tariff["stars"])],
-        )
-        await callback.answer()
-        return
-    user = await db.get_user(callback.from_user.id)
-    if not user.get("email"):
-        await state.set_state(EmailState.waiting_email)
-        await state.update_data(tariff_code=code, analysis_id=analysis_id)
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="email_cancel")]])
-        await edit_text_or_caption(callback.message, "Для создания счёта Platega укажи email в формате user@domain.tld.", kb)
-        await callback.answer()
-        return
-    await create_platega_payment(callback.message.chat.id, callback.from_user.id, code, analysis_id, user["email"], callback.message)
+    price = f"{tariff['rub']} ₽" if provider == "platega" else f"{tariff['stars']} ⭐"
+    pay_method = "Platega" if provider == "platega" else "Telegram Stars"
+    await callback.message.answer(
+        f"Тариф «{esc(tariff['title'])}» — {price}.\n\n"
+        f"Оплата через {pay_method} пока недоступна. Попробуй позже.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="⬅️ Назад к тарифам", callback_data=f"tariffs:{parts[3]}")],
+            [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")],
+        ]),
+    )
     await callback.answer()
-
-
-async def create_platega_payment(chat_id: int, user_id: int, code: str, analysis_id: int, email: str, message: types.Message | None = None):
-    tariff = TARIFFS[code]
-    pending_ref = f"pending_{uuid4().hex}"
-    payment_id = await db.create_pending_payment(user_id, "platega", pending_ref, code, tariff["rub"], "RUB")
-    try:
-        invoice = await create_platega_invoice(payment_id, code, tariff["rub"], email, f"Полный AI-разбор стиля: {tariff['title']}")
-        await db.set_payment_external_id(payment_id, invoice.external_id)
-    except Exception as exc:
-        logger.warning("Platega invoice creation unavailable: %s", type(exc).__name__)
-        await bot.send_message(chat_id, "Счёт Platega пока не удалось создать. Выбери Telegram Stars или обратись в поддержку.", reply_markup=tariff_payment_kb(code, analysis_id))
-        return
-    if invoice.is_mock:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить оплату (Platega TEST)", callback_data=f"plategamock:{payment_id}")], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
-        text = f"<b>Счёт Platega TEST</b>\n\n{TARIFFS_DESCRIPTION}\nEmail для счёта: {esc(email)}\n\nТестовая заглушка оплаты."
-    elif invoice.pay_url:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Оплатить ({tariff['rub']} ₽)", url=invoice.pay_url)], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
-        text = f"<b>Счёт Platega</b>\n\n{TARIFFS_DESCRIPTION}\nEmail для счёта: {esc(email)}"
-    else:
-        await bot.send_message(chat_id, "Platega не вернул ссылку на оплату.")
-        return
-    if message:
-        await edit_text_or_caption(message, text, kb)
-    else:
-        await bot.send_message(chat_id, text, reply_markup=kb)
-
-
-@dp.message(EmailState.waiting_email, F.text)
-async def process_payment_email(message: types.Message, state: FSMContext):
-    email = message.text.strip()
-    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
-        await message.answer("Email выглядит неверно. Введи адрес в формате user@domain.tld или нажми /cancel.")
-        return
-    await db.save_user_email(message.from_user.id, email)
-    data = await state.get_data()
-    await state.clear()
-    code = data.get("tariff_code", "single")
-    analysis_id = int(data.get("analysis_id", 0))
-    await create_platega_payment(message.chat.id, message.from_user.id, code, analysis_id, email)
-
-
-@dp.callback_query(F.data == "email_cancel")
-async def cb_email_cancel(callback: types.CallbackQuery, state: FSMContext):
-    await state.clear()
-    await callback.message.edit_text("Ввод email отменён.", reply_markup=tariff_menu_kb())
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("plategamock:"))
-async def cb_platega_mock(callback: types.CallbackQuery):
-    if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
-    if not config.platega_mock_mode:
-        await callback.answer("Тестовый режим отключён", show_alert=True); return
-    raw = callback.data.split(":", 1)[1]
-    if not raw.isdigit(): await callback.answer("Некорректный платёж", show_alert=True); return
-    payment = await db.get_payment_by_id(int(raw))
-    if not payment or payment["user_id"] != callback.from_user.id:
-        await callback.answer("Платёж не найден", show_alert=True); return
-    granted = await db.grant_tariff(payment["user_id"], payment["tariff_code"], "platega", payment["external_id"], payment["amount"], payment["currency"])
-    if granted:
-        await edit_text_or_caption(callback.message, "Оплата подтверждена.\n" + account_status(await db.get_user(callback.from_user.id)), InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]))
-        await callback.answer("Тариф активирован")
-    else:
-        await callback.answer("Платёж уже обработан или не прошёл проверку", show_alert=True)
 
 
 @dp.callback_query(F.data.startswith("pay_stars:"))
 async def pay_stars(callback: types.CallbackQuery):
     if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
-    raw_id = callback.data.split(":", 1)[1]
-    if not raw_id.isdigit():
-        await callback.answer("Некорректный запрос.", show_alert=True)
-        return
-    analysis_id = int(raw_id)
-
-    an = await db.get_analysis(analysis_id)
-    if not an or an["tg_id"] != callback.from_user.id:
-        await callback.answer("Скан не найден.", show_alert=True)
-        return
-    if an["is_unlocked"]:
-        await callback.answer("Этот разбор уже открыт!", show_alert=True)
-        return
-
-    await bot.send_invoice(
-        chat_id=callback.from_user.id,
-        title="Полный разбор X-RAY",
-        description=f"Открытие детального плана улучшений (скан #{analysis_id})",
-        payload=f"xray:{analysis_id}:{callback.from_user.id}",
-        currency="XTR",
-        prices=[LabeledPrice(label="Полный разбор", amount=config.stars_price)],
-    )
+    await callback.message.answer("Оплата Telegram Stars пока недоступна. Попробуй позже.")
     await callback.answer()
 
 
@@ -999,7 +895,7 @@ async def admin_stats_text():
     for code,tariff in ALL_TARIFFS.items():
         rub=tariff_stats.get((code,"RUB"),{"count":0,"total":0}); stars=tariff_stats.get((code,"XTR"),{"count":0,"total":0})
         revenue_lines.append(f"{esc(tariff['title'])}: {rub['count']} покупок / {rub['total']} ₽; {stars['count']} / {stars['total']} ⭐")
-    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | Platega: {'MOCK' if config.platega_mock_mode else 'LIVE'}")
+    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | Platega: заглушка")
 
 @dp.message(Command("admin"))
 async def cmd_admin(message):
@@ -1094,10 +990,9 @@ async def main():
 
     await db.init()
     logger.info(
-        "Database: %s | AI: %s | Platega mock: %s",
+        "Database: %s | AI: %s | Platega checkout: unavailable placeholder",
         "Supabase/PostgreSQL" if config.is_postgres else f"SQLite ({config.sqlite_path})",
         config.gemini_model if config.gemini_api_key else "MOCK",
-        config.platega_mock_mode,
     )
 
     await bot.set_my_commands([

@@ -49,11 +49,6 @@ class Config:
     rollypay_signature_header: str = os.getenv("ROLLYPAY_SIGNATURE_HEADER", "X-Signature").strip()
     rollypay_test_mode: bool = _as_bool(os.getenv("ROLLYPAY_TEST_MODE", "false"), default=False)
 
-    platega_mock_mode: bool = _as_bool(os.getenv("PLATEGA_MOCK_MODE", "true"), default=True)
-    platega_api_key: str = os.getenv("PLATEGA_API_KEY", "").strip()
-    platega_api_url: str = os.getenv("PLATEGA_API_URL", "").strip()
-    platega_webhook_secret: str = os.getenv("PLATEGA_WEBHOOK_SECRET", "").strip()
-
     web_host: str = os.getenv("WEB_HOST", "0.0.0.0").strip()
     port: int = int(os.getenv("PORT", "8080"))
 
