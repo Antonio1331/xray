@@ -6,12 +6,10 @@ load_dotenv()
 
 TARIFFS = {
     "single": {"title": "1 разбор", "rub": 49, "stars": 35, "credits": 1},
-}
-LEGACY_TARIFFS = {
     "pack_5": {"title": "5 разборов (-19%)", "rub": 199, "stars": 130, "credits": 5},
     "pro_30d": {"title": "PRO / Безлимит на 30 дней", "rub": 499, "stars": 320, "credits": 0, "subscription_days": 30},
 }
-ALL_TARIFFS = {**TARIFFS, **LEGACY_TARIFFS}
+ALL_TARIFFS = TARIFFS
 PRO_DAILY_LIMIT = 20
 
 
@@ -32,7 +30,7 @@ class Config:
     privacy_url: str = os.getenv(
         "PRIVACY_URL", "https://telegra.ph/Politika-konfidencialnosti-08-01-83"
     ).strip()
-    support_contact: str = os.getenv("SUPPORT_CONTACT", "").strip()
+    support_contact: str = (os.getenv("SUPPORT_CONTACT") or "@Senior_Antonn").strip()
 
     database_url: str = os.getenv("DATABASE_URL", "").strip()
     sqlite_path: str = os.getenv("SQLITE_PATH", "xray.db").strip()

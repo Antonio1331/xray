@@ -77,7 +77,7 @@ def consent_kb() -> InlineKeyboardMarkup:
 def support_contact_button() -> InlineKeyboardButton | None:
     contact = config.support_contact.strip()
     if contact.startswith("@"):
-        return InlineKeyboardButton(text="Связаться с поддержкой", url=f"https://t.me/{contact[1:]}")
+        return InlineKeyboardButton(text="✍️ Написать обращение", url=f"https://t.me/{contact[1:]}")
     if contact and "@" in contact:
         return InlineKeyboardButton(text="Контакт поддержки", callback_data="support_contact_show")
     return None
@@ -90,7 +90,7 @@ def support_contact_kb() -> InlineKeyboardMarkup:
     rows = []
     button = support_contact_button()
     if button: rows.append([button])
-    rows.extend([[InlineKeyboardButton(text="✍️ Написать обращение", callback_data="support_form")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
+    rows.extend([[InlineKeyboardButton(text="Оставить обращение в боте", callback_data="support_form")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 def support_contact_text() -> str:
@@ -100,7 +100,7 @@ def support_contact_text() -> str:
 TARIFFS_DESCRIPTION = (
     "Базовая карточка-превью — бесплатно: балл, потенциал и сильная сторона.\n\n"
     "Полный AI-разбор стиля по фото — разовая цифровая услуга: анализ света, кроя, цветов, ракурса и позы, плюс 5 шагов улучшений.\n"
-    "Цена: 49 ₽ через Platega или 35 Telegram Stars.\n"
+    "Тарифы: 1 разбор — 49 ₽ / 35 ⭐; 5 разборов — 199 ₽ / 130 ⭐; PRO на 30 дней — 499 ₽ / 320 ⭐. Оплата картой или СБП через Platega, либо Telegram Stars.\n"
     "После подтверждения оплаты результат сразу выдаётся в боте."
 )
 
