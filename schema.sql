@@ -1,6 +1,7 @@
 CREATE TABLE IF NOT EXISTS users (
     tg_id BIGINT PRIMARY KEY,
     username TEXT,
+    email TEXT,
     referrer_id BIGINT REFERENCES users(tg_id) ON DELETE SET NULL,
     invited_count INTEGER NOT NULL DEFAULT 0,
     free_unlocks INTEGER NOT NULL DEFAULT 0,
@@ -20,6 +21,7 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS credits INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_until TIMESTAMPTZ;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_scans_today INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE users ADD COLUMN IF NOT EXISTS pro_scans_reset_date DATE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email TEXT;
 
 CREATE TABLE IF NOT EXISTS analyses (
     id BIGSERIAL PRIMARY KEY,
@@ -49,7 +51,7 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS payments (
     id BIGSERIAL PRIMARY KEY,
     user_id BIGINT NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('rollypay', 'stars')),
+    provider TEXT NOT NULL CHECK (provider IN ('platega', 'rollypay', 'stars')),
     external_id TEXT NOT NULL,
     tariff_code TEXT NOT NULL CHECK (tariff_code IN ('single', 'pack_5', 'pro_30d')),
     amount INTEGER NOT NULL,
@@ -59,6 +61,9 @@ CREATE TABLE IF NOT EXISTS payments (
     paid_at TIMESTAMPTZ,
     UNIQUE (provider, external_id)
 );
+
+ALTER TABLE payments DROP CONSTRAINT IF EXISTS payments_provider_check;
+ALTER TABLE payments ADD CONSTRAINT payments_provider_check CHECK (provider IN ('platega', 'rollypay', 'stars'));
 
 CREATE INDEX IF NOT EXISTS idx_payments_user_created
     ON payments(user_id, created_at DESC);

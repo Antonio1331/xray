@@ -3,12 +3,13 @@ from typing import Optional
 import aiosqlite
 import asyncpg
 
-from config import config, TARIFFS, PRO_DAILY_LIMIT
+from config import config, ALL_TARIFFS, PRO_DAILY_LIMIT
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS users (
     tg_id INTEGER PRIMARY KEY,
     username TEXT,
+    email TEXT,
     referrer_id INTEGER REFERENCES users(tg_id) ON DELETE SET NULL,
     invited_count INTEGER NOT NULL DEFAULT 0,
     free_unlocks INTEGER NOT NULL DEFAULT 0,
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS support_tickets (
 CREATE TABLE IF NOT EXISTS payments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,
-    provider TEXT NOT NULL CHECK (provider IN ('rollypay', 'stars')),
+    provider TEXT NOT NULL CHECK (provider IN ('platega', 'rollypay', 'stars')),
     external_id TEXT NOT NULL,
     tariff_code TEXT NOT NULL CHECK (tariff_code IN ('single', 'pack_5', 'pro_30d')),
     amount INTEGER NOT NULL,
@@ -122,10 +123,38 @@ class Database:
                 ("subscription_until", "TEXT"),
                 ("pro_scans_today", "INTEGER NOT NULL DEFAULT 0"),
                 ("pro_scans_reset_date", "TEXT"),
+                ("email", "TEXT"),
             ):
                 if name not in columns:
                     await self._sqlite.execute(f"ALTER TABLE users ADD COLUMN {name} {definition}")
             await self._sqlite.commit()
+            async with self._sqlite.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='payments'") as cur:
+                payment_ddl_row = await cur.fetchone()
+            payment_ddl = (payment_ddl_row[0] or "") if payment_ddl_row else ""
+            if "platega" not in payment_ddl.lower():
+                await self._sqlite.execute("BEGIN IMMEDIATE")
+                try:
+                    await self._sqlite.execute("""CREATE TABLE payments_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL REFERENCES users(tg_id) ON DELETE CASCADE,
+                        provider TEXT NOT NULL CHECK (provider IN ('platega','rollypay','stars')),
+                        external_id TEXT NOT NULL,
+                        tariff_code TEXT NOT NULL CHECK (tariff_code IN ('single','pack_5','pro_30d')),
+                        amount INTEGER NOT NULL,
+                        currency TEXT NOT NULL CHECK (currency IN ('RUB','XTR')),
+                        status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid')),
+                        created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                        paid_at TEXT,
+                        UNIQUE(provider,external_id)
+                    )""")
+                    await self._sqlite.execute("INSERT INTO payments_new SELECT * FROM payments")
+                    await self._sqlite.execute("DROP TABLE payments")
+                    await self._sqlite.execute("ALTER TABLE payments_new RENAME TO payments")
+                    await self._sqlite.execute("CREATE INDEX IF NOT EXISTS idx_payments_user_created ON payments(user_id, created_at DESC)")
+                    await self._sqlite.commit()
+                except Exception:
+                    await self._sqlite.rollback()
+                    raise
 
     async def accept_terms(self, tg_id: int):
         if self.is_pg:
@@ -133,6 +162,14 @@ class Database:
                 await conn.execute("UPDATE users SET terms_accepted = TRUE, terms_accepted_at = COALESCE(terms_accepted_at, NOW()) WHERE tg_id = $1", tg_id)
         else:
             await self._sqlite.execute("UPDATE users SET terms_accepted = 1, terms_accepted_at = COALESCE(terms_accepted_at, CURRENT_TIMESTAMP) WHERE tg_id = ?", (tg_id,))
+            await self._sqlite.commit()
+
+    async def save_user_email(self, tg_id: int, email: str):
+        if self.is_pg:
+            async with self._pool.acquire() as conn:
+                await conn.execute("UPDATE users SET email=$2 WHERE tg_id=$1", tg_id, email)
+        else:
+            await self._sqlite.execute("UPDATE users SET email=? WHERE tg_id=?", (email,tg_id))
             await self._sqlite.commit()
 
     async def accepted_terms(self, tg_id: int) -> bool:
@@ -148,8 +185,8 @@ class Database:
             "payers": "SELECT COUNT(DISTINCT user_id) FROM (SELECT tg_id AS user_id FROM orders WHERE status='paid' UNION SELECT user_id FROM payments WHERE status='paid') AS paid_users",
             "stars_count": "SELECT (SELECT COUNT(*) FROM orders WHERE status='paid' AND provider='stars') + (SELECT COUNT(*) FROM payments WHERE status='paid' AND provider='stars')",
             "stars_sum": "SELECT (SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid' AND provider='stars') + (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid' AND provider='stars')",
-            "sbp_count": "SELECT (SELECT COUNT(*) FROM orders WHERE status='paid' AND provider='rollypay_sbp') + (SELECT COUNT(*) FROM payments WHERE status='paid' AND provider='rollypay')",
-            "sbp_sum": "SELECT (SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid' AND provider='rollypay_sbp') + (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid' AND provider='rollypay')",
+            "sbp_count": "SELECT (SELECT COUNT(*) FROM orders WHERE status='paid' AND provider='rollypay_sbp') + (SELECT COUNT(*) FROM payments WHERE status='paid' AND provider IN ('rollypay','platega'))",
+            "sbp_sum": "SELECT (SELECT COALESCE(SUM(amount),0) FROM orders WHERE status='paid' AND provider='rollypay_sbp') + (SELECT COALESCE(SUM(amount),0) FROM payments WHERE status='paid' AND provider IN ('rollypay','platega'))",
             "free": "SELECT COUNT(*) FROM analyses WHERE is_unlocked = TRUE AND NOT EXISTS (SELECT 1 FROM orders WHERE orders.analysis_id = analyses.id AND status = 'paid')",
         }
         out = {}
@@ -163,7 +200,7 @@ class Database:
         return out
 
     async def admin_orders(self, provider: str = "all", offset: int = 0, limit: int = 10) -> list[dict]:
-        provider_filter = "" if provider == "all" else (" WHERE status='pending'" if provider == "pending" else " WHERE provider='stars'" if provider == "stars" else " WHERE provider IN ('rollypay','rollypay_sbp')")
+        provider_filter = "" if provider == "all" else (" WHERE status='pending'" if provider == "pending" else " WHERE provider='stars'" if provider == "stars" else " WHERE provider IN ('platega','rollypay','rollypay_sbp')")
         base = "SELECT o.id,o.tg_id,o.provider,o.amount,o.external_id,o.status,o.created_at,o.paid_at,u.username FROM orders o JOIN users u ON u.tg_id=o.tg_id UNION ALL SELECT p.id,p.user_id AS tg_id,p.provider,p.amount,p.external_id,p.status,p.created_at,p.paid_at,u.username FROM payments p JOIN users u ON u.tg_id=p.user_id"
         q = "SELECT * FROM (" + base + ") AS payment_rows" + provider_filter + " ORDER BY id DESC LIMIT " + ("$1 OFFSET $2" if self.is_pg else "? OFFSET ?")
         if self.is_pg:
@@ -670,10 +707,10 @@ class Database:
             row = await cur.fetchone(); return row[0] if row else None
 
     async def grant_tariff(self, user_id: int, tariff_code: str, provider: str, external_id: str, amount: int, currency: str) -> bool:
-        tariff = TARIFFS.get(tariff_code)
+        tariff = ALL_TARIFFS.get(tariff_code)
         expected_currency = "XTR" if provider == "stars" else "RUB"
         expected_amount = tariff["stars"] if tariff and provider == "stars" else tariff["rub"] if tariff else None
-        if not tariff or provider not in ("stars", "rollypay") or currency != expected_currency or amount != expected_amount or not external_id:
+        if not tariff or provider not in ("stars", "platega", "rollypay") or currency != expected_currency or amount != expected_amount or not external_id:
             return False
         if self.is_pg:
             async with self._pool.acquire() as conn:

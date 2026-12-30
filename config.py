@@ -6,9 +6,12 @@ load_dotenv()
 
 TARIFFS = {
     "single": {"title": "1 разбор", "rub": 49, "stars": 35, "credits": 1},
+}
+LEGACY_TARIFFS = {
     "pack_5": {"title": "5 разборов (-19%)", "rub": 199, "stars": 130, "credits": 5},
     "pro_30d": {"title": "PRO / Безлимит на 30 дней", "rub": 499, "stars": 320, "credits": 0, "subscription_days": 30},
 }
+ALL_TARIFFS = {**TARIFFS, **LEGACY_TARIFFS}
 PRO_DAILY_LIMIT = 20
 
 
@@ -23,12 +26,13 @@ class Config:
     bot_token: str = os.getenv("BOT_TOKEN", "").strip()
     bot_username: str = os.getenv("BOT_USERNAME", "xray_scanbot").lstrip("@").strip()
     admin_id: int = int(os.getenv("ADMIN_ID", "0") or "0")
-    user_agreement_url: str = os.getenv(
-        "USER_AGREEMENT_URL", "https://telegra.ph/Polzovatelskoe-soglashenie-12-07-64"
+    terms_url: str = os.getenv(
+        "TERMS_URL", "https://telegra.ph/Polzovatelskoe-soglashenie-08-01-39"
     ).strip()
-    privacy_policy_url: str = os.getenv(
-        "PRIVACY_POLICY_URL", "https://telegra.ph/Politika-konfidencialnosti-12-07-89"
+    privacy_url: str = os.getenv(
+        "PRIVACY_URL", "https://telegra.ph/Politika-konfidencialnosti-08-01-83"
     ).strip()
+    support_contact: str = os.getenv("SUPPORT_CONTACT", "").strip()
 
     database_url: str = os.getenv("DATABASE_URL", "").strip()
     sqlite_path: str = os.getenv("SQLITE_PATH", "xray.db").strip()
@@ -46,6 +50,11 @@ class Config:
     rollypay_webhook_secret: str = os.getenv("ROLLYPAY_WEBHOOK_SECRET", "").strip()
     rollypay_signature_header: str = os.getenv("ROLLYPAY_SIGNATURE_HEADER", "X-Signature").strip()
     rollypay_test_mode: bool = _as_bool(os.getenv("ROLLYPAY_TEST_MODE", "false"), default=False)
+
+    platega_mock_mode: bool = _as_bool(os.getenv("PLATEGA_MOCK_MODE", "true"), default=True)
+    platega_api_key: str = os.getenv("PLATEGA_API_KEY", "").strip()
+    platega_api_url: str = os.getenv("PLATEGA_API_URL", "").strip()
+    platega_webhook_secret: str = os.getenv("PLATEGA_WEBHOOK_SECRET", "").strip()
 
     web_host: str = os.getenv("WEB_HOST", "0.0.0.0").strip()
     port: int = int(os.getenv("PORT", "8080"))

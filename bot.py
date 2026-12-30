@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 from urllib.parse import quote
 from uuid import uuid4
 
@@ -24,9 +25,10 @@ from aiogram.types import (
 
 from ai_service import analyze_photo, is_photo_allowed, PhotoModerationUnavailable
 from card import generate_xray_card
-from config import config, TARIFFS, PRO_DAILY_LIMIT
+from config import config, TARIFFS, ALL_TARIFFS, PRO_DAILY_LIMIT
 from db import db
-from payments.rollypay import create_sbp_invoice, create_tariff_invoice
+from payments.rollypay import create_sbp_invoice
+from payments.platega import create_platega_invoice
 from security import ImageValidationError, RateLimiter, esc, parse_ref_id, sanitize_image
 from web_server import build_web_app
 
@@ -49,6 +51,9 @@ support_limiter = RateLimiter(cooldown_sec=30)
 class SupportState(StatesGroup):
     waiting_message = State()
 
+class EmailState(StatesGroup):
+    waiting_email = State()
+
 class AdminState(StatesGroup):
     user_search = State()
     ticket_reply = State()
@@ -67,10 +72,37 @@ def menu_inline() -> InlineKeyboardMarkup:
 OFFER_TEXT = ("<b>Оферта и условия</b>\n\nСервис предоставляет развлекательно-информационный анализ стиля по фотографии. Бесплатная карточка содержит краткий результат; оплата открывает полный цифровой разбор. Возврат возможен при техническом сбое, если отчёт не доставлен. Отправляя фото, вы подтверждаете право на его передачу для анализа. Поддержка доступна через кнопку «💬 Поддержка».")
 
 def consent_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="✅ Принять и продолжить", callback_data="offer_accept")]])
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.terms_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_url)], [InlineKeyboardButton(text="✅ Принять и продолжить", callback_data="offer_accept")]])
+
+def support_contact_button() -> InlineKeyboardButton | None:
+    contact = config.support_contact.strip()
+    if contact.startswith("@"):
+        return InlineKeyboardButton(text="Связаться с поддержкой", url=f"https://t.me/{contact[1:]}")
+    if contact and "@" in contact:
+        return InlineKeyboardButton(text="Контакт поддержки", callback_data="support_contact_show")
+    return None
 
 def documents_kb() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
+    rows = [[InlineKeyboardButton(text="Пользовательское соглашение", url=config.terms_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_url)], [InlineKeyboardButton(text="Поддержка", callback_data="support")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def support_contact_kb() -> InlineKeyboardMarkup:
+    rows = []
+    button = support_contact_button()
+    if button: rows.append([button])
+    rows.extend([[InlineKeyboardButton(text="✍️ Написать обращение", callback_data="support_form")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+def support_contact_text() -> str:
+    contact = esc(config.support_contact) if config.support_contact else "не настроен"
+    return f"<b>Поддержка</b>\nКонтакт: <code>{contact}</code>\nЕсли нужен ответ внутри бота, нажми «Написать обращение»."
+
+TARIFFS_DESCRIPTION = (
+    "Базовая карточка-превью — бесплатно: балл, потенциал и сильная сторона.\n\n"
+    "Полный AI-разбор стиля по фото — разовая цифровая услуга: анализ света, кроя, цветов, ракурса и позы, плюс 5 шагов улучшений.\n"
+    "Цена: 49 ₽ через Platega или 35 Telegram Stars.\n"
+    "После подтверждения оплаты результат сразу выдаётся в боте."
+)
 
 def profile_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history"), InlineKeyboardButton(text="💎 Тарифы", callback_data="tariffs:0")], [InlineKeyboardButton(text="📄 Документы", callback_data="documents")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]])
@@ -133,7 +165,7 @@ def tariff_menu_kb(analysis_id: int = 0) -> InlineKeyboardMarkup:
 def tariff_payment_kb(code: str, analysis_id: int = 0) -> InlineKeyboardMarkup:
     tariff = TARIFFS[code]
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"Оплатить картой / СБП ({tariff['rub']} ₽)", callback_data=f"tariffpay:rollypay:{code}:{analysis_id}")],
+        [InlineKeyboardButton(text=f"Оплатить картой / СБП ({tariff['rub']} ₽)", callback_data=f"tariffpay:platega:{code}:{analysis_id}")],
         [InlineKeyboardButton(text=f"Оплатить Stars ({tariff['stars']} ⭐)", callback_data=f"tariffpay:stars:{code}:{analysis_id}")],
         [InlineKeyboardButton(text="⬅️ Назад к тарифам", callback_data=f"tariffs:{analysis_id}")],
     ])
@@ -178,8 +210,6 @@ async def open_full_scan(chat_id: int, user_id: int, analysis_id: int):
         await send_full_report(chat_id, analysis_id)
     elif result in ("pro", "credit"):
         await send_full_report(chat_id, analysis_id)
-        if result == "credit" and await db.latest_paid_tariff(user_id) == "single":
-            await bot.send_message(chat_id, "В следующий раз выгоднее взять 5 разборов за 199 ₽ (экономия около 20%).", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="💎 Посмотреть тарифы", callback_data="tariffs:0")]]))
     elif result == "limit":
         await bot.send_message(chat_id, f"Дневной лимит PRO — {PRO_DAILY_LIMIT} полных разборов — достигнут. Он обновится завтра.", reply_markup=tariff_menu_kb(analysis_id))
     elif result == "paywall":
@@ -238,7 +268,7 @@ async def cmd_start(message: types.Message, state: FSMContext):
 
 @dp.callback_query(F.data == "offer_read")
 async def offer_read(callback: types.CallbackQuery):
-    await callback.message.edit_text(OFFER_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)], [InlineKeyboardButton(text="⬅️ Назад", callback_data="offer_back")]]))
+    await callback.message.edit_text(OFFER_TEXT, reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.terms_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_url)], [InlineKeyboardButton(text="⬅️ Назад", callback_data="offer_back")]]))
     await callback.answer()
 
 @dp.callback_query(F.data == "offer_back")
@@ -305,8 +335,13 @@ async def cmd_terms(message: types.Message, state: FSMContext):
     await message.answer(
         "<b>Условия использования (Оферта)</b>\n\n"
         "Официальное пользовательское соглашение и политика конфиденциальности доступны по кнопкам ниже.",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.user_agreement_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_policy_url)]]),
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Пользовательское соглашение", url=config.terms_url)], [InlineKeyboardButton(text="Политика конфиденциальности", url=config.privacy_url)]]),
     )
+
+@dp.message(Command("tariffs"))
+async def cmd_tariffs(message: types.Message, state: FSMContext):
+    await state.clear()
+    await message.answer(f"<b>Тарифы</b>\n\n{TARIFFS_DESCRIPTION}", reply_markup=tariff_menu_kb())
 
 
 @dp.callback_query(F.data == "terms")
@@ -321,22 +356,33 @@ async def cb_documents(callback: types.CallbackQuery):
 
 @dp.message(Command("privacy"))
 async def cmd_privacy(message: types.Message):
-    await message.answer("Политика конфиденциальности:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть политику конфиденциальности", url=config.privacy_policy_url)]]))
+    await message.answer("Политика конфиденциальности:", reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Открыть политику конфиденциальности", url=config.privacy_url)]]))
 
 
+async def show_support_contact(chat_id: int):
+    await bot.send_message(chat_id, support_contact_text(), reply_markup=support_contact_kb())
+
+
+@dp.message(Command("help"))
 @dp.message(Command("support"))
 @dp.message(Command("paysupport"))
 async def cmd_support(message: types.Message, state: FSMContext):
-    await state.set_state(SupportState.waiting_message)
-    await message.answer(
-        "<b>Поддержка X-RAY</b>\n\n"
-        "Опиши свой вопрос одним сообщением (если вопрос по оплате — укажи номер счёта или скана).\n"
-        "Для отмены отправь /cancel."
-    )
+    await state.clear()
+    await show_support_contact(message.chat.id)
 
 
 @dp.callback_query(F.data == "support")
-async def cb_support(callback: types.CallbackQuery, state: FSMContext):
+async def cb_support(callback: types.CallbackQuery):
+    await callback.message.edit_text(support_contact_text(), reply_markup=support_contact_kb())
+    await callback.answer()
+
+@dp.callback_query(F.data == "support_contact_show")
+async def cb_support_contact_show(callback: types.CallbackQuery):
+    contact = esc(config.support_contact or "не настроен")
+    await callback.answer(contact, show_alert=True)
+
+@dp.callback_query(F.data == "support_form")
+async def cb_support_form(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(SupportState.waiting_message)
     await callback.message.answer(
         "<b>Поддержка X-RAY</b>\n\n"
@@ -411,10 +457,10 @@ async def cmd_stats(message: types.Message):
     s = await db.get_stats()
     mode_db = "Supabase/PostgreSQL" if config.is_postgres else "SQLite"
     mode_ai = "Gemini Vision" if config.gemini_api_key else "MOCK"
-    mode_pay = "MOCK" if config.rollypay_mock_mode else "LIVE"
+    mode_pay = "MOCK" if config.platega_mock_mode else "LIVE"
     await message.answer(
         "<b>Статистика X-RAY</b>\n\n"
-        f"БД: <b>{mode_db}</b> | AI: <b>{mode_ai}</b> | RollyPay: <b>{mode_pay}</b>\n\n"
+        f"БД: <b>{mode_db}</b> | AI: <b>{mode_ai}</b> | Platega: <b>{mode_pay}</b>\n\n"
         f"Пользователей: <b>{s['users']}</b>\n"
         f"Сканов: <b>{s['scans']}</b>\n"
         f"Оплачено заказов: <b>{s['paid']}</b>\n"
@@ -547,7 +593,7 @@ async def cb_tariffs(callback: types.CallbackQuery):
     if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
     raw = callback.data.split(":", 1)[1]
     analysis_id = int(raw) if raw.isdigit() else 0
-    await edit_text_or_caption(callback.message, "<b>Тарифы</b>\nВыбери подходящий вариант доступа.", tariff_menu_kb(analysis_id))
+    await edit_text_or_caption(callback.message, f"<b>Тарифы</b>\n\n{TARIFFS_DESCRIPTION}", tariff_menu_kb(analysis_id))
     await callback.answer()
 
 
@@ -573,15 +619,15 @@ async def cb_tariff(callback: types.CallbackQuery):
     if len(parts) != 3 or parts[1] not in TARIFFS or not parts[2].isdigit(): await callback.answer("Тариф не найден", show_alert=True); return
     code, analysis_id = parts[1], int(parts[2])
     tariff = TARIFFS[code]
-    await edit_text_or_caption(callback.message, f"<b>{esc(tariff['title'])}</b>\nВыбери способ оплаты.", tariff_payment_kb(code, analysis_id))
+    await edit_text_or_caption(callback.message, f"<b>{esc(tariff['title'])}</b>\n\n{TARIFFS_DESCRIPTION}\n\nВыбери способ оплаты.", tariff_payment_kb(code, analysis_id))
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("tariffpay:"))
-async def cb_tariff_pay(callback: types.CallbackQuery):
+async def cb_tariff_pay(callback: types.CallbackQuery, state: FSMContext):
     if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
     parts = callback.data.split(":")
-    if len(parts) != 4 or parts[1] not in ("rollypay", "stars") or parts[2] not in TARIFFS or not parts[3].isdigit():
+    if len(parts) != 4 or parts[1] not in ("platega", "stars") or parts[2] not in TARIFFS or not parts[3].isdigit():
         await callback.answer("Некорректный тариф", show_alert=True); return
     provider, code, analysis_id = parts[1], parts[2], int(parts[3])
     tariff = TARIFFS[code]
@@ -589,7 +635,7 @@ async def cb_tariff_pay(callback: types.CallbackQuery):
         await bot.send_invoice(
             chat_id=callback.from_user.id,
             title=f"РЕНТГЕН // AI — {tariff['title']}",
-            description=f"Покупка тарифа «{tariff['title']}»",
+            description=f"{TARIFFS_DESCRIPTION[:240]}",
             payload=f"{code}:{callback.from_user.id}:{uuid4().hex[:8]}",
             provider_token="",
             currency="XTR",
@@ -597,37 +643,76 @@ async def cb_tariff_pay(callback: types.CallbackQuery):
         )
         await callback.answer()
         return
-    pending_ref = f"pending_{uuid4().hex}"
-    payment_id = await db.create_pending_payment(callback.from_user.id, "rollypay", pending_ref, code, tariff["rub"], "RUB")
-    try:
-        invoice = await create_tariff_invoice(payment_id, code, f"Тариф {tariff['title']}", callback.from_user.id)
-        await db.set_payment_external_id(payment_id, invoice.external_id)
-    except Exception as exc:
-        logger.exception("RollyPay tariff invoice creation failed for payment %s", payment_id)
-        await callback.answer("СБП временно недоступна. Выбери Stars.", show_alert=True)
+    user = await db.get_user(callback.from_user.id)
+    if not user.get("email"):
+        await state.set_state(EmailState.waiting_email)
+        await state.update_data(tariff_code=code, analysis_id=analysis_id)
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="❌ Отмена", callback_data="email_cancel")]])
+        await edit_text_or_caption(callback.message, "Для создания счёта Platega укажи email в формате user@domain.tld.", kb)
+        await callback.answer()
         return
-    if invoice.is_mock:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить оплату (RollyPay TEST)", callback_data=f"tariffmock:{payment_id}")], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
-        await edit_text_or_caption(callback.message, f"<b>Счёт RollyPay TEST</b>\nТариф: {esc(tariff['title'])}\nСумма: {tariff['rub']} ₽\n\nТестовая заглушка оплаты.", kb)
-    elif invoice.pay_url:
-        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Оплатить ({tariff['rub']} ₽)", url=invoice.pay_url)], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
-        await edit_text_or_caption(callback.message, f"<b>Счёт RollyPay</b>\nТариф: {esc(tariff['title'])}\nСумма: {tariff['rub']} ₽", kb)
-    else:
-        await callback.message.answer("RollyPay не вернул ссылку на оплату.")
+    await create_platega_payment(callback.message.chat.id, callback.from_user.id, code, analysis_id, user["email"], callback.message)
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("tariffmock:"))
-async def cb_tariff_mock(callback: types.CallbackQuery):
+async def create_platega_payment(chat_id: int, user_id: int, code: str, analysis_id: int, email: str, message: types.Message | None = None):
+    tariff = TARIFFS[code]
+    pending_ref = f"pending_{uuid4().hex}"
+    payment_id = await db.create_pending_payment(user_id, "platega", pending_ref, code, tariff["rub"], "RUB")
+    try:
+        invoice = await create_platega_invoice(payment_id, code, tariff["rub"], email, f"Полный AI-разбор стиля: {tariff['title']}")
+        await db.set_payment_external_id(payment_id, invoice.external_id)
+    except Exception as exc:
+        logger.warning("Platega invoice creation unavailable: %s", type(exc).__name__)
+        await bot.send_message(chat_id, "Счёт Platega пока не удалось создать. Выбери Telegram Stars или обратись в поддержку.", reply_markup=tariff_payment_kb(code, analysis_id))
+        return
+    if invoice.is_mock:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="✅ Подтвердить оплату (Platega TEST)", callback_data=f"plategamock:{payment_id}")], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
+        text = f"<b>Счёт Platega TEST</b>\n\n{TARIFFS_DESCRIPTION}\nEmail для счёта: {esc(email)}\n\nТестовая заглушка оплаты."
+    elif invoice.pay_url:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=f"Оплатить ({tariff['rub']} ₽)", url=invoice.pay_url)], [InlineKeyboardButton(text="⬅️ К тарифам", callback_data=f"tariffs:{analysis_id}")]])
+        text = f"<b>Счёт Platega</b>\n\n{TARIFFS_DESCRIPTION}\nEmail для счёта: {esc(email)}"
+    else:
+        await bot.send_message(chat_id, "Platega не вернул ссылку на оплату.")
+        return
+    if message:
+        await edit_text_or_caption(message, text, kb)
+    else:
+        await bot.send_message(chat_id, text, reply_markup=kb)
+
+
+@dp.message(EmailState.waiting_email, F.text)
+async def process_payment_email(message: types.Message, state: FSMContext):
+    email = message.text.strip()
+    if len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email):
+        await message.answer("Email выглядит неверно. Введи адрес в формате user@domain.tld или нажми /cancel.")
+        return
+    await db.save_user_email(message.from_user.id, email)
+    data = await state.get_data()
+    await state.clear()
+    code = data.get("tariff_code", "single")
+    analysis_id = int(data.get("analysis_id", 0))
+    await create_platega_payment(message.chat.id, message.from_user.id, code, analysis_id, email)
+
+
+@dp.callback_query(F.data == "email_cancel")
+async def cb_email_cancel(callback: types.CallbackQuery, state: FSMContext):
+    await state.clear()
+    await callback.message.edit_text("Ввод email отменён.", reply_markup=tariff_menu_kb())
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("plategamock:"))
+async def cb_platega_mock(callback: types.CallbackQuery):
     if not await require_terms(callback.from_user.id, callback.message.chat.id): await callback.answer(); return
-    if not config.rollypay_mock_mode:
+    if not config.platega_mock_mode:
         await callback.answer("Тестовый режим отключён", show_alert=True); return
     raw = callback.data.split(":", 1)[1]
     if not raw.isdigit(): await callback.answer("Некорректный платёж", show_alert=True); return
     payment = await db.get_payment_by_id(int(raw))
     if not payment or payment["user_id"] != callback.from_user.id:
         await callback.answer("Платёж не найден", show_alert=True); return
-    granted = await db.grant_tariff(payment["user_id"], payment["tariff_code"], "rollypay", payment["external_id"], payment["amount"], payment["currency"])
+    granted = await db.grant_tariff(payment["user_id"], payment["tariff_code"], "platega", payment["external_id"], payment["amount"], payment["currency"])
     if granted:
         await edit_text_or_caption(callback.message, "Оплата подтверждена.\n" + account_status(await db.get_user(callback.from_user.id)), InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="📊 История", callback_data="history")], [InlineKeyboardButton(text="⬅️ В меню", callback_data="menu")]]))
         await callback.answer("Тариф активирован")
@@ -666,9 +751,9 @@ async def pay_stars(callback: types.CallbackQuery):
 @dp.pre_checkout_query()
 async def process_pre_checkout(query: PreCheckoutQuery):
     parts = (query.invoice_payload or "").split(":")
-    if len(parts) == 3 and parts[0] in TARIFFS:
+    if len(parts) == 3 and parts[0] in ALL_TARIFFS:
         tariff_code, owner_id, nonce = parts
-        tariff = TARIFFS[tariff_code]
+        tariff = ALL_TARIFFS[tariff_code]
         if not owner_id.isdigit() or len(nonce) != 8 or int(owner_id) != query.from_user.id or query.currency != "XTR" or query.total_amount != tariff["stars"]:
             await query.answer(ok=False, error_message="Параметры тарифа не совпали.")
             return
@@ -698,8 +783,8 @@ async def process_pre_checkout(query: PreCheckoutQuery):
 async def on_successful_payment(message: types.Message):
     sp = message.successful_payment
     parts = (sp.invoice_payload or "").split(":")
-    if len(parts) == 3 and parts[0] in TARIFFS and parts[1].isdigit() and int(parts[1]) == message.from_user.id:
-        tariff = TARIFFS[parts[0]]
+    if len(parts) == 3 and parts[0] in ALL_TARIFFS and parts[1].isdigit() and int(parts[1]) == message.from_user.id:
+        tariff = ALL_TARIFFS[parts[0]]
         if sp.currency != "XTR" or sp.total_amount != tariff["stars"]:
             logger.error("Stars tariff payment mismatch for user %s", message.from_user.id)
             await message.answer("Не удалось подтвердить параметры оплаты. Напиши в поддержку и приложи чек.")
@@ -724,7 +809,7 @@ async def on_successful_payment(message: types.Message):
 
 
 async def on_tariff_paid(user_id: int, tariff_code: str):
-    tariff = TARIFFS.get(tariff_code)
+    tariff = ALL_TARIFFS.get(tariff_code)
     if not tariff:
         return
     user = await db.get_user(user_id)
@@ -774,17 +859,17 @@ async def pay_sbp(callback: types.CallbackQuery):
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="✅ Подтвердить оплату (RollyPay TEST)",
+                        text="✅ Подтвердить оплату (старый тестовый счёт)",
                         callback_data=f"mock_sbp_ok:{order_id}",
                     )
                 ]
             ]
         )
         await callback.message.answer(
-            f"<b>Счёт #{order_id} (СБП / RollyPay — тестовый режим)</b>\n\n"
+            f"<b>Счёт #{order_id} (старый тестовый заказ)</b>\n\n"
             f"Сумма: <b>{config.sbp_price_rub} ₽</b>\n"
             f"Услуга: Полный цифровой разбор стиля #{analysis_id}\n\n"
-            "<i>Заглушка для демонстрации сценария оплаты. После подключения API RollyPay здесь появится ссылка/QR СБП.</i>",
+            "<i>Этот ранее созданный заказ сохранён для совместимости с историей платежей.</i>",
             reply_markup=kb,
         )
     else:
@@ -839,7 +924,7 @@ async def fallback_message(message: types.Message):
     elif txt == "📊 История":
         if await require_terms(message.from_user.id, message.chat.id): await show_history(message.chat.id, message.from_user.id)
     elif txt == "💬 Поддержка":
-        await start_support_message(message, dp.fsm.get_context(bot=bot, chat_id=message.chat.id, user_id=message.from_user.id))
+        await message.answer(support_contact_text(), reply_markup=support_contact_kb())
     elif txt == "📄 Документы":
         await message.answer("<b>Документы</b>\nОфициальные условия сервиса и политика обработки данных.", reply_markup=documents_kb())
     elif txt == "💎 Тарифы":
@@ -911,10 +996,10 @@ async def admin_stats_text():
     s=await db.admin_stats(); users=s['users'] or 0; conv=(s['payers']*100/users) if users else 0
     tariff_stats=await db.tariff_revenue()
     revenue_lines=[]
-    for code,tariff in TARIFFS.items():
+    for code,tariff in ALL_TARIFFS.items():
         rub=tariff_stats.get((code,"RUB"),{"count":0,"total":0}); stars=tariff_stats.get((code,"XTR"),{"count":0,"total":0})
         revenue_lines.append(f"{esc(tariff['title'])}: {rub['count']} покупок / {rub['total']} ₽; {stars['count']} / {stars['total']} ⭐")
-    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | RollyPay: {'MOCK' if config.rollypay_mock_mode else 'LIVE'}")
+    return (f"<b>📊 Статистика</b>\nПользователи: {users} (оферту приняли {s['accepted']})\nНовые: {s['new24']} за 24ч / {s['new7']} за 7д\nСканы: {s['scans']} (открыто {s['unlocked']})\nПлатящих: {s['payers']} ({conv:.1f}%)\nStars: {s['stars_count']} оплат / {s['stars_sum']} ⭐\nСБП: {s['sbp_count']} оплат / {s['sbp_sum']} ₽\n<b>Тарифы:</b>\n"+"\n".join(revenue_lines)+f"\nБесплатные открытия: {s['free']}\nТикеты: {(await db.get_stats())['open_tickets']} открытых\nБД: {'Supabase' if config.is_postgres else 'SQLite'} | AI: {'Gemini' if config.gemini_api_key else 'MOCK'} | Platega: {'MOCK' if config.platega_mock_mode else 'LIVE'}")
 
 @dp.message(Command("admin"))
 async def cmd_admin(message):
@@ -986,7 +1071,7 @@ async def admin_broadcast_preview(message,state):
 
 @dp.message(F.text == "💬 Поддержка")
 async def support_reply_button(message: types.Message, state: FSMContext):
-    await start_support_message(message, state)
+    await message.answer(support_contact_text(), reply_markup=support_contact_kb())
 
 @dp.message()
 async def fallback_dispatch(message: types.Message):
@@ -1009,10 +1094,10 @@ async def main():
 
     await db.init()
     logger.info(
-        "Database: %s | AI: %s | RollyPay mock: %s",
+        "Database: %s | AI: %s | Platega mock: %s",
         "Supabase/PostgreSQL" if config.is_postgres else f"SQLite ({config.sqlite_path})",
         config.gemini_model if config.gemini_api_key else "MOCK",
-        config.rollypay_mock_mode,
+        config.platega_mock_mode,
     )
 
     await bot.set_my_commands([
@@ -1020,6 +1105,8 @@ async def main():
         BotCommand(command="profile", description="Мой профиль и история"),
         BotCommand(command="terms", description="Оферта и условия"),
         BotCommand(command="privacy", description="Политика конфиденциальности"),
+        BotCommand(command="tariffs", description="Тарифы и цены"),
+        BotCommand(command="help", description="Поддержка"),
         BotCommand(command="support", description="Написать в поддержку"),
         BotCommand(command="paysupport", description="Вопросы по оплате"),
         BotCommand(command="admin", description="Админ-панель"),
