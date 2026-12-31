@@ -234,7 +234,7 @@ def account_status(user: dict) -> str:
 
 
 async def main_menu_text(user_id: int) -> str:
-    return "<b>РЕНТГЕН // AI</b>\nВыбери действие или отправь фото.\n\n" + account_status(await db.get_user(user_id))
+    return "<b>РЕНТГЕН // AI</b>\nКодовое слово: Пейпинг\nВыбери действие или отправь фото.\n\n" + account_status(await db.get_user(user_id))
 
 
 async def open_full_scan(chat_id: int, user_id: int, analysis_id: int):
